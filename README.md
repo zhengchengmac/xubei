@@ -77,3 +77,7 @@ docs/工作原理.md   各家接口、鉴权怎么拿、状态文件字段、已
 许可见 `LICENSE`。有问题或想法：
 
 Eric Liu · zhengcheng_mac@icloud.com
+
+## 冒烟检查
+
+`bash tools/冒烟检查.sh` 只查本仓库（Python/Swift/安装脚本语法与关键文件），不碰 /Applications 和生产 launchd。交接说明见 `AI交接手册.md`（2026-10-25 新建）。
