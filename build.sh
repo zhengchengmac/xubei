@@ -106,4 +106,4 @@ if ! pgrep -f "$INSTALLED/Contents/MacOS/AgentPoints" >/dev/null; then
   launchctl kickstart "gui/$(id -u)/$AGENT" 2>/dev/null || true
 fi
 
-echo "已生成 $APP（版本 $VERSION，build $BUILD）"
+echo "已生成 ${APP}（版本 ${VERSION}，build ${BUILD}）"
