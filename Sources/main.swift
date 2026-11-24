@@ -494,7 +494,10 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             sub = bad.map { "\($0.name)：\($0.detail)" }.joined(separator: "；")
         } else {
             head = "今天 \(s.ran_at) 已领齐"
-            var bits: [String] = []
+            // 补充行固定拆成两段：第一段余额，第二段到期 + 新活动。
+            // 全挤一行的话会在窄菜单里折成三行，把「（MiniMax）」「新活动」甩到末尾独成一截，很难读。
+            var balanceBits: [String] = []
+            var eventBits: [String] = []
             // 优先用盘查里的实时余额：Wake 掉线后台账没有新快照，旧数会一直挂在这（2026-11-13 买了积分仍显示旧值）
             if let q = apps.first(where: { $0.key == "qoder" && $0.remaining != nil })
                 ?? apps.first(where: { $0.key.hasPrefix("qoder-") && ($0.expires ?? "").hasPrefix("桌面端在用") && $0.remaining != nil })
@@ -505,21 +508,24 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 if let total = denom, total > 0 {
                     bit += String(format: "（%.0f%%）", min(remaining, total) / total * 100)
                 }
-                bits.append(bit)
+                balanceBits.append(bit)
             } else if let last = ledger.last(where: { $0.type == "balance" && $0.service == "Qoder" && $0.add_on != nil }),
                       let remaining = last.add_on?.remaining {
-                bits.append("Qoder 剩 \(remaining)")
+                balanceBits.append("Qoder 剩 \(remaining)")
             }
             if let first = grants.min(by: { $0.1 < $1.1 }) {
                 let df = DateFormatter()
                 df.dateFormat = "M月d日"
                 let day = df.string(from: first.1)
                 // 前一段已经写了 Qoder，同一家的到期就别再把名字重复一遍
-                bits.append(first.0.hasPrefix("Qoder")
+                eventBits.append(first.0.hasPrefix("Qoder")
                     ? "最早到期 \(day) \(first.2) 分"
                     : "\(day) 最早到期 \(first.2) 分（\(first.0)）")
             }
-            sub = bits.joined(separator: " · ")
+            sub = [balanceBits, eventBits]
+                .map { $0.joined(separator: " · ") }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
         }
     } else {
         head = "还没有记录"
