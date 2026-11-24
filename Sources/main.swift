@@ -1530,7 +1530,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 主菜单：结论 →「额度」→「详情」→「操作」→ 关于/退出，四段各有明确归口。
+    /// 主菜单：结论 →「额度」（分组标题，不可点）→「详情 ▸」→「操作 ▸」→ 关于/退出。
+    /// 详情和操作都做成能点开的子菜单：以前它们是灰色分组标题，点下去没反应，看着像坏了。
     /// 就地清空重建（不换 NSMenu 对象）：menuWillOpen 时刷新也不会打断菜单。
     func rebuildMenu() {
         guard let status, let menu = status.menu else { return }
@@ -1583,11 +1584,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        // 「详情」组：所有只供查看的子菜单归在同一分组标题下，层级与命名口径一致
-        let detailSection = NSMenuItem()
-        detailSection.title = "详情"
-        detailSection.view = SectionRow(title: "详情", width: rowW)
-        menu.addItem(detailSection)
+        // 「详情」：点得开，里面是三个只读子菜单（已失效 / 到期与活动 / 今日与统计）。
+        // 以前这里只是一行灰色小标题，点它没反应，使用者会以为坏了。
+        let detailRoot = NSMenu(title: "详情")
+        detailRoot.autoenablesItems = false
 
         if deadCount > 0 {
             let deadMenu = NSMenu(title: "已失效 / 读不到")
@@ -1613,22 +1613,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem(title: "已失效 / 读不到 \(deadCount) 项", action: nil, keyEquivalent: "")
             item.isEnabled = true
             item.submenu = deadMenu
-            menu.addItem(item)
+            detailRoot.addItem(item)
         }
 
         if !detailTexts.isEmpty {
-            let detailMenu = NSMenu(title: "到期与活动")
-            detailMenu.autoenablesItems = false
+            let expiryMenu = NSMenu(title: "到期与活动")
+            expiryMenu.autoenablesItems = false
             for (i, text) in detailTexts.enumerated() {
                 let row = line(text)
                 // 「到期与活动」里的第一行就是到期汇总：悬停给出全部顺序，不用逐行往下扫
                 if i == 0, text.hasPrefix("到期："), !allTip.isEmpty { row.toolTip = allTip }
-                detailMenu.addItem(row)
+                expiryMenu.addItem(row)
             }
             let item = NSMenuItem(title: "到期与活动", action: nil, keyEquivalent: "")
             item.isEnabled = true
-            item.submenu = detailMenu
-            menu.addItem(item)
+            item.submenu = expiryMenu
+            detailRoot.addItem(item)
         }
 
         // 「今日与统计」：今日结论只认 compose() 产出的那一行，不再从 snapshot 重述一遍
@@ -1653,20 +1653,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let todayItem = NSMenuItem(title: "今日与统计", action: nil, keyEquivalent: "")
         todayItem.isEnabled = true
         todayItem.submenu = todayMenu
-        menu.addItem(todayItem)
+        detailRoot.addItem(todayItem)
+
+        if detailRoot.numberOfItems > 0 {
+            let detailHost = NSMenuItem(title: "详情", action: nil, keyEquivalent: "")
+            detailHost.isEnabled = true
+            detailHost.submenu = detailRoot
+            menu.addItem(detailHost)
+        }
 
         menu.addItem(.separator())
-        // 「操作」组：所有能点的动作归在同一分组标题下，不再散落几段
-        let actionSection = NSMenuItem()
-        actionSection.title = "操作"
-        actionSection.view = SectionRow(title: "操作", width: rowW)
-        menu.addItem(actionSection)
+        // 「操作」：同样点得开，动作都在里面，不再挂一行点了没反应的灰标题
+        let actionRoot = NSMenu(title: "操作")
+        actionRoot.autoenablesItems = false
         if running {
             let busy = action("正在领取…", #selector(runOnce), symbol: "hourglass")
             busy.isEnabled = false
-            menu.addItem(busy)
+            actionRoot.addItem(busy)
         } else {
-            menu.addItem(action("立即领一次", #selector(runOnce), symbol: "arrow.clockwise"))
+            actionRoot.addItem(action("立即领一次", #selector(runOnce), symbol: "arrow.clockwise"))
         }
         let switchTargets = apps.filter { appFamily($0.key).0 == "qoder" && ($0.uid8?.isEmpty == false) }
         if switchTargets.count >= 2 {
@@ -1691,9 +1696,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let host = NSMenuItem(title: "切换 Qoder 登录账号", action: nil, keyEquivalent: "")
             host.submenu = sub
             host.isEnabled = true
-            menu.addItem(host)
+            actionRoot.addItem(host)
         }
-        menu.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
+        actionRoot.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
+
+        let actionHost = NSMenuItem(title: "操作", action: nil, keyEquivalent: "")
+        actionHost.isEnabled = true
+        actionHost.submenu = actionRoot
+        menu.addItem(actionHost)
+
         menu.addItem(.separator())
         menu.addItem(action("关于 续杯", #selector(about), symbol: "info.circle"))
         menu.addItem(action("退出", #selector(quit), symbol: "power"))
@@ -1886,8 +1897,6 @@ if CommandLine.arguments.contains("--render-rows") {
                          hasDetail: !detailTexts.isEmpty)
     save(HeaderRow(head: head, sub: sub, width: w), "header")
     save(SectionRow(title: "额度", legend: true, width: w), "section-quota")
-    save(SectionRow(title: "详情", width: w), "section-detail")
-    save(SectionRow(title: "操作", width: w), "section-action")
     // 和 rebuildMenu 用同一份到期小字（menuRow），渲染出来的才是菜单里真实那一行
     let expiryByKey = expiriesByKey(upcomingExpiries(loadLedger(), now: now))
     for a in activeApps {
