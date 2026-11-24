@@ -13,3 +13,9 @@ __pycache__/
 .run.lock
 build/
 .DS_Store
+.qoder-pat
+.codebuddy-auth.json
+.codebuddy-dead
+.qoder-accounts.json
+.qoder-wake-uid
+.zcode-key

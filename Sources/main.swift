@@ -25,6 +25,7 @@ let REVEAL = PROJECT + "/.唤出图标"
 let REVEAL_WINDOW: TimeInterval = 3600
 let INVENTORY = PROJECT + "/积分盘查.json"
 let NOTIFIED_KEY = "campaignNotified"
+let LOW_QUOTA_KEY = "lowQuotaNotified"
 
 struct Item: Codable {
     let name: String
@@ -51,6 +52,14 @@ struct LedgerLine: Codable {
     var amount: Int?
     var expires_at: String?
     var add_on: AddOn?
+    var combined: Bool? = nil   // Qoder 余额快照的口径标记：true=套餐+加油包合计
+    var credits: Double?   // Trae / MiniMax / CodeBuddy 的余额快照（只有剩余，没有已用）
+    var claimed_at: String?
+    var grant_id: String?
+    var account: String?        // Qoder：哪个账号领的（uid 前 8 位）
+    var account_name: String?   // Qoder：账号短名（手机后四位）
+    var unit: String?
+    var note: String?
 }
 
 struct InvApp: Codable {
@@ -65,7 +74,24 @@ struct InvApp: Codable {
     var used: Double?
     var quota_known: Bool?
     var expires: String?
+    var expires_days: Double?
     var note: String?
+    var stale: Bool? = nil
+    var purchased_remaining: Double? = nil   // 买的那个池子还剩多少（进度条蓝色）
+    var gifted_remaining: Double? = nil      // 送的那个池子还剩多少（进度条绿色）
+    var basis: Double? = nil                // 百分比/进度条的分母（Qoder：套餐总量+加油包剩余的，不算用光的包）
+    var uid8: String? = nil          // Qoder 账号行：切换登录账号要用
+    var switchable: Bool? = nil    // 有没有登录快照（没快照切不了）
+    var claimed: Double? = nil     // 本机台账累计领到的分数（README 定义的「领」）
+    var state_text: String? = nil  // 菜单里直接显示的短原因：掉登录 / 没接口 / 没接 Go / 用不了
+    var usable: Bool? = nil        // false=余额还有但实际跑不了任务，折进失效区
+}
+
+struct Credential: Codable {
+    var name: String
+    var expires_at: String
+    var days: Double
+    var hint: String
 }
 
 struct Campaign: Codable {
@@ -75,11 +101,22 @@ struct Campaign: Codable {
     var found_at: String
 }
 
+struct FreeModel: Codable {
+    var name: String
+    var url: String?
+    var end: String?
+    var end_text: String?
+    var status: String?
+    var note: String?
+}
+
 struct Inventory: Codable {
     var updated_at: String
     var claimed_since: String?
     var apps: [InvApp]
     var campaigns: [Campaign]?
+    var free_models: [FreeModel]?
+    var credentials: [Credential]?
 }
 
 let dayFormat: DateFormatter = {
@@ -102,6 +139,7 @@ let minuteFormat: DateFormatter = {
 
 func freshCampaigns(_ list: [Campaign], now: Date) -> [Campaign] {
     list.filter { c in
+        guard !c.text.contains("已结束") else { return false }   // 结束的旧条目不算新活动，别再弹提醒
         guard let t = minuteFormat.date(from: c.found_at) else { return false }
         return now.timeIntervalSince(t) < 86400
     }
@@ -136,6 +174,105 @@ func parseStamp(_ text: String) -> Date? {
     // 服务端给的是带微秒的 ISO 串，截到秒再解析
     let head = String(text.prefix(19)) + "Z"
     return stampFormat.date(from: head)
+}
+
+/// 一笔将来会到期的积分：哪家、什么时候、多少分
+struct Expiry {
+    let service: String
+    let when: Date
+    let amount: Int
+}
+
+let expiryDayFormat: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "M月d日"
+    return f
+}()
+
+func daysUntil(_ when: Date, from now: Date) -> Int {
+    Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
+}
+
+/// 哪天到期/还有几天：当天写「今天」，过期的写「已过期」，这里的口径和「到期与活动」那几行保持一致
+func expiryWhenText(_ when: Date, now: Date) -> String {
+    if Calendar.current.isDate(when, inSameDayAs: now) { return "今天" }
+    return "\(max(daysUntil(when, from: now), 1)) 天后"
+}
+
+/// 台账里的服务名 → 菜单里那一行的 key（目前只有这两家会记 grant 行）
+let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax"]
+
+/// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
+func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
+    ledger.filter { $0.type == "grant" }
+        .compactMap { row -> Expiry? in
+            guard let text = row.expires_at, let when = parseStamp(text), when > now else { return nil }
+            var label = row.service ?? "?"
+            // Qoder 有两个账号：提示里带上账号短名，别把两个账号的笔数混成一家
+            if row.service == "Qoder",
+               let who = (row.account_name?.isEmpty == false ? row.account_name : row.account),
+               !who.isEmpty {
+                label = "Qoder(\(who))"
+            }
+            return Expiry(service: label, when: when, amount: row.amount ?? 0)
+        }
+        .sorted { $0.when < $1.when }
+}
+
+/// 悬停提示：一笔一行，按到期时间依次排；service 收窄到一家时不重复写软件名。
+/// 台账里积了几十笔，提示只列最近 limit 笔，剩下的折成一句，别糊一屏。
+func expiryTooltip(_ items: [Expiry], service: String?, now: Date, limit: Int = 6) -> String {
+    let shown = items.prefix(limit).map { e -> String in
+        let who = service == nil ? "\(e.service) " : ""
+        return "\(who)\(expiryDayFormat.string(from: e.when)) \(e.amount) 分到期"
+            + "（\(expiryWhenText(e.when, now: now))）"
+    }
+    var out = shown.joined(separator: "\n")
+    let rest = items.dropFirst(limit)
+    if !rest.isEmpty {
+        let restAmount = rest.reduce(0) { $0 + $1.amount }
+        out += "\n……后面还有 \(rest.count) 笔共 \(restAmount) 分"
+    }
+    return out
+}
+
+/// 按菜单里那一行的 key 归拢：「qoder」只认不分账号的那一份（分账号的行小字是「桌面端在用…」，不掺和）
+func expiriesByKey(_ items: [Expiry]) -> [String: [Expiry]] {
+    var out: [String: [Expiry]] = [:]
+    for e in items {
+        if let key = LEDGER_SERVICE_KEY[e.service] { out[key, default: []].append(e) }
+    }
+    return out
+}
+
+/// 菜单里的一行：小字从「最早 X月X日 到期」补成「最早 X月X日 N 分到期」，
+/// 悬停时依次列出这家后面几笔。别的口径（桌面端在用 / 套餐到 / 接口未提供）原样不动。
+func menuRow(_ app: InvApp, byKey: [String: [Expiry]], now: Date) -> (app: InvApp, tip: String?) {
+    var row = app
+    let mine = byKey[app.key] ?? []
+    if let first = mine.first, (row.expires ?? "").hasPrefix("最早 ") {
+        row.expires = "最早 \(expiryDayFormat.string(from: first.when)) \(first.amount) 分到期"
+    }
+    var tips: [String] = []
+    if !mine.isEmpty { tips.append(expiryTooltip(mine, service: nil, now: now)) }
+    if let note = app.note, !note.isEmpty { tips.append(note) }
+    return (row, tips.isEmpty ? nil : tips.joined(separator: "\n\n"))
+}
+
+let isoFormat: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+func modelEndDate(_ model: FreeModel) -> Date? {
+    guard let text = model.end else { return nil }
+    return isoFormat.date(from: text)
+}
+
+func modelDaysLeft(_ model: FreeModel, now: Date) -> Int? {
+    guard let end = modelEndDate(model), end > now else { return nil }
+    return Calendar.current.dateComponents([.day], from: now, to: end).day
 }
 
 func loadStatus() -> Status? {
@@ -196,9 +333,10 @@ func stateWord(_ state: String) -> String {
 
 /// 菜单栏标题、主菜单一句话结论、子菜单里的明细。App 和 --dump 都走这里。
 func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
-             campaigns: [Campaign]) -> (String, String, String, [String]) {
+             campaigns: [Campaign], apps: [InvApp] = [],
+             freeModels: [FreeModel] = []) -> (String, String, String, [String]) {
     var title = " 没记录"
-    var lines = ["", "", ""]
+    var lines = ["", ""]   // [0] 结论、[1] 到期；消耗行按家动态追加
     let now = Date()
     let today = dayFormat.string(from: now)
 
@@ -206,8 +344,8 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     if let s = snapshot {
         let done = s.items.filter { $0.state == "claimed" || $0.state == "already" }.count
         let bad = s.items.filter { $0.state == "error" || $0.state == "none" }
-        title = running ? " 正在领…"
-            : (bad.isEmpty ? " \(done)/\(s.items.count)" : " \(done)/\(s.items.count) 有异常")
+        // 菜单栏只留数字（2026-11-08 使用者说不要显示「有异常」三个字）；有没有问题看菜单里第一行
+        title = running ? " 正在领…" : " \(done)/\(s.items.count)"
         let verdict = s.items.map { "\($0.name) \(stateWord($0.state))" }.joined(separator: "、")
         lines[0] = (s.date == today ? "今天 \(s.ran_at) 跑过：" : "最近一次 \(s.date) \(s.ran_at)：")
             + verdict
@@ -220,7 +358,13 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     let grants = ledger.filter { $0.type == "grant" }
         .compactMap { g -> (String, Date, Int)? in
             guard let text = g.expires_at, let when = parseStamp(text), when > now else { return nil }
-            return (g.service ?? "?", when, g.amount ?? 0)
+            var label = g.service ?? "?"
+            // Qoder 有两个账号：按账号分开算到期和笔数（旧记录没有 account 字段，仍归到 Qoder）
+            if g.service == "Qoder" {
+                let who = (g.account_name?.isEmpty == false ? g.account_name : g.account) ?? ""
+                if !who.isEmpty { label = "Qoder(\(who))" }
+            }
+            return (label, when, g.amount ?? 0)
         }
     if grants.isEmpty {
         lines[1] = "到期：台账里还没有未过期的领取记录"
@@ -229,46 +373,104 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         df.dateFormat = "M月d日"
         var groups: [String: [(Date, Int)]] = [:]
         for (svc, when, amount) in grants { groups[svc, default: []].append((when, amount)) }
-        let parts = groups.map { svc, items -> (Date, String) in
+        // 每家一行：合成一行会被菜单宽度截断，拆开也更易扫读
+        var expiryLines: [(Date, String)] = []
+        for (svc, items) in groups {
             let soon = items.map { $0.0 }.min()!
             let days = Calendar.current.dateComponents([.day], from: now, to: soon).day ?? 0
+            let whenText = Calendar.current.isDate(soon, inSameDayAs: now) ? "今天" : "\(max(days, 1)) 天后"
             let total = items.reduce(0) { $0 + $1.1 }
-            return (soon, "\(svc) \(df.string(from: soon))（\(days) 天后到期，\(items.count) 笔 \(total) 分）")
-        }.sorted { $0.0 < $1.0 }.map { $0.1 }
-        lines[1] = "到期：" + parts.joined(separator: "；")
+            // 最早这一笔自己的分数写在日期后面：只写日期会让人以为整家都是那天到期
+            let soonAmount = items.first(where: { $0.0 == soon })?.1 ?? 0
+            expiryLines.append((soon, "\(svc) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
+                + "（\(whenText)，共 \(items.count) 笔 \(total) 分）"))
+        }
+        let joined = expiryLines.sorted { $0.0 < $1.0 }.map { $0.1 }
+        lines[1] = "到期：" + joined[0]
+        lines.append(contentsOf: joined.dropFirst())
+        // 逐笔到期：按到期日排好，直接告诉使用者「先花哪一笔」，不再把后面的笔数
+        // 压成「N 笔 X 分」——台账里 53 笔的明细本来就都在，只是以前没接出来。
+        let df2 = DateFormatter()
+        df2.dateFormat = "M月d日"
+        let soonGrants = grants.sorted { $0.1 < $1.1 }.prefix(6)
+        if !soonGrants.isEmpty {
+            lines.append("逐笔到期（先花靠前的）：")
+            for (svc, when, amount) in soonGrants {
+                let d = Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
+                let whenText = Calendar.current.isDate(when, inSameDayAs: now) ? "今天" : "\(max(d, 1)) 天后"
+                lines.append("  \(df2.string(from: when)) \(svc) \(amount) 分 · \(whenText)")
+            }
+        }
     }
 
-    // 第三行：消耗速度。用 Qoder 每天最后一条余额快照算日均，再看余额够用几天
-    var byDate: [String: AddOn] = [:]
-    for row in ledger where row.type == "balance" && row.service == "Qoder" && row.add_on != nil {
-        if let d = row.date { byDate[d] = row.add_on }   // 后一条覆盖前一条 = 取当天最后一次
+    // 第三段：消耗速度。每家用"当天最后一次余额快照"算日均，再看余额够用几天。
+    // Qoder 的快照带 used（已用），其他家只有剩余数——日均分别用 used 增量和剩余减量算。
+    func snapshots(_ svc: String) -> [(date: String, remaining: Double, used: Double?)] {
+        var byDate: [String: (Double, Double?)] = [:]
+        let rows = ledger.filter { $0.type == "balance" && $0.service == svc }
+        // 只跟同口径的快照比：Qoder 2026-11-13 起把套餐算进来（combined=true），别和之前的加油包口径混着算
+        let sameGauge = rows.last?.combined == true
+        // Qoder 有几个账号：余额快照 2026-11-23 起带账号名，只跟同一个账号的历史比，别把别人的余额串过来
+        let sameAccount = (rows.last?.account_name).flatMap { $0.isEmpty ? nil : $0 }
+        for row in rows {
+            if sameGauge, row.combined != true { continue }
+            if let who = sameAccount, row.account_name != who { continue }
+            if let d = row.date {
+                if let add = row.add_on, let rem = add.remaining {
+                    byDate[d] = (Double(rem), add.used.map(Double.init))   // 后一条覆盖前一条 = 取当天最后一次
+                } else if let c = row.credits {
+                    byDate[d] = (c, nil)
+                }
+            }
+        }
+        return byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
     }
-    let dates = byDate.keys.sorted()
-    if let lastKey = dates.last, let last = byDate[lastKey] {
+    var burnLines: [String] = []
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy"] {
+        let snaps = snapshots(svc)
+        guard let last = snaps.last else { continue }
+        // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
+        var display = svc
+        if svc == "Qoder",
+           let who = ledger.last(where: { $0.type == "balance" && $0.service == svc
+               && $0.account_name?.isEmpty == false })?.account_name {
+            display = "Qoder(\(who))"
+        }
         var label = "今天"
-        if lastKey != today {
-            let parts = lastKey.split(separator: "-")
+        if last.date != today {
+            let parts = last.date.split(separator: "-")
             if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
                 label = "最近一次（\(m)月\(d)日）"
             } else {
-                label = "最近一次（\(lastKey)）"
+                label = "最近一次（\(last.date)）"
             }
         }
-        var text = "Qoder 消耗：\(label)已用 \(last.used ?? 0) 分，剩 \(last.remaining ?? 0) 分"
-        if dates.count >= 2, let firstKey = dates.first, let first = byDate[firstKey],
-           let a = dayFormat.date(from: firstKey), let b = dayFormat.date(from: lastKey) {
+        var text: String
+        if let used = last.used {
+            // used 是累计用量，不是"今天"的：写清楚，别把累计数当今日消耗
+            text = "\(display) 消耗：累计已用 \(Int(used)) 分，剩 \(Int(last.remaining)) 分"
+        } else {
+            text = "\(display) 消耗：\(label)剩 \(Int(last.remaining)) 分"
+        }
+        if snaps.count >= 2, let first = snaps.first,
+           let a = dayFormat.date(from: first.date), let b = dayFormat.date(from: last.date) {
             let span = max(1, Calendar.current.dateComponents([.day], from: a, to: b).day ?? 1)
-            let burned = Double((last.used ?? 0) - (first.used ?? 0)) / Double(span)
+            let burned: Double
+            if let lastUsed = last.used, let firstUsed = first.used {
+                burned = (lastUsed - firstUsed) / Double(span)
+            } else {
+                burned = (first.remaining - last.remaining) / Double(span)   // 只有剩余数：减量=消耗
+            }
             if burned > 0 {
-                text = String(format: "Qoder 消耗：近 %d 天日均 %.0f 分，剩 %d 分大约够用 %d 天",
-                              span, burned, last.remaining ?? 0,
-                              Int(Double(last.remaining ?? 0) / burned))
+                text = String(format: "%@ 消耗：近 %d 天日均 %.0f 分，剩 %d 分大约够用 %d 天",
+                              display, span, burned, Int(last.remaining),
+                              Int(last.remaining / burned))
             }
         }
-        lines[2] = text
-    } else {
-        lines[2] = "Qoder 消耗：还没有用量快照"
+        burnLines.append(text)
     }
+    if burnLines.isEmpty { burnLines = ["还没有用量快照"] }
+    lines += burnLines
 
     let fresh = freshCampaigns(campaigns, now: now)
     if !fresh.isEmpty {
@@ -293,8 +495,19 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         } else {
             head = "今天 \(s.ran_at) 已领齐"
             var bits: [String] = []
-            if let last = ledger.last(where: { $0.type == "balance" && $0.service == "Qoder" && $0.add_on != nil }),
-               let remaining = last.add_on?.remaining {
+            // 优先用盘查里的实时余额：Wake 掉线后台账没有新快照，旧数会一直挂在这（2026-11-13 买了积分仍显示旧值）
+            if let q = apps.first(where: { $0.key == "qoder" && $0.remaining != nil })
+                ?? apps.first(where: { $0.key.hasPrefix("qoder-") && ($0.expires ?? "").hasPrefix("桌面端在用") && $0.remaining != nil })
+                ?? apps.first(where: { $0.key.hasPrefix("qoder-") && $0.remaining != nil }),
+               let remaining = q.remaining {
+                let denom = q.basis ?? q.total
+                var bit = "Qoder 剩 \(fmtAmount(remaining))" + (denom.map { " / \(fmtAmount($0))" } ?? "")
+                if let total = denom, total > 0 {
+                    bit += String(format: "（%.0f%%）", min(remaining, total) / total * 100)
+                }
+                bits.append(bit)
+            } else if let last = ledger.last(where: { $0.type == "balance" && $0.service == "Qoder" && $0.add_on != nil }),
+                      let remaining = last.add_on?.remaining {
                 bits.append("Qoder 剩 \(remaining)")
             }
             if let first = grants.min(by: { $0.1 < $1.1 }) {
@@ -302,7 +515,9 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 df.dateFormat = "M月d日"
                 let day = df.string(from: first.1)
                 // 前一段已经写了 Qoder，同一家的到期就别再把名字重复一遍
-                bits.append(first.0 == "Qoder" ? "最早到期 \(day)" : "\(day) 最早到期（\(first.0)）")
+                bits.append(first.0.hasPrefix("Qoder")
+                    ? "最早到期 \(day) \(first.2) 分"
+                    : "\(day) 最早到期 \(first.2) 分（\(first.0)）")
             }
             sub = bits.joined(separator: " · ")
         }
@@ -312,6 +527,24 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
     if !fresh.isEmpty {
         sub += (sub.isEmpty ? "" : " · ") + "新活动 \(fresh.count) 条"
+    }
+
+    // 3 天内到期且还有余额：单独一行，并让图标出现提醒，别让它作废；
+    // 免费模型活动快到期也走同一行，否则要主动开菜单才看得到
+    let expiring = apps.filter { app in
+        guard let days = app.expires_days, days >= 0, (app.remaining ?? 0) > 0 else { return false }
+        return days <= 3
+    }
+    var soonNames = expiring.map { app -> String in
+        let days = app.expires_days ?? 0
+        return days < 1 ? "\(app.name) 今天到期" : "\(app.name) \(Int(days.rounded())) 天后"
+    }
+    soonNames += freeModels.compactMap { model in
+        guard let days = modelDaysLeft(model, now: now), days <= 3 else { return nil }
+        return "\(model.name) 免费剩 \(days) 天"
+    }
+    if !soonNames.isEmpty {
+        lines.append("快到期：" + soonNames.joined(separator: "、"))
     }
     return (title, head, sub, lines)
 }
@@ -326,6 +559,13 @@ func shouldShow(_ snapshot: Status?, now: Date) -> Bool {
     return s.items.contains { $0.state == "error" || $0.state == "none" }
 }
 
+/// 今天全部领齐、没有失败项：菜单栏不占「杯子 + 4/4」，只留一个勾
+func allClaimed(_ snapshot: Status?, running: Bool, now: Date) -> Bool {
+    guard !running, let s = snapshot,
+          s.date == dayFormat.string(from: now), !s.items.isEmpty else { return false }
+    return s.items.allSatisfy { $0.state == "claimed" || $0.state == "already" }
+}
+
 /// 藏起来之后使用者还能双击 /Applications 里的 App 把它叫出来一会儿，不然连"立即领一次"都点不到
 func requestReveal() {
     try? Data("\(Int(Date().timeIntervalSince1970))".utf8).write(to: URL(fileURLWithPath: REVEAL))
@@ -337,13 +577,15 @@ func revealRequested(now: Date) -> Bool {
     return now.timeIntervalSince1970 - stamp < REVEAL_WINDOW
 }
 
-func menuBarVisible(snapshot: Status?, now: Date, hasCampaign: Bool) -> Bool {
-    shouldShow(snapshot, now: now) || revealRequested(now: now) || hasCampaign
+func menuBarVisible(snapshot: Status?, now: Date, hasCampaign: Bool,
+                    hasExpiring: Bool = false) -> Bool {
+    shouldShow(snapshot, now: now) || revealRequested(now: now) || hasCampaign || hasExpiring
 }
 
+/// 数值统一给准确数；只有过亿/过百万才用「万/亿」缩写（MiniMax 12313 曾被压成「1 万」，使用者提出来了）
 func fmtAmount(_ n: Double) -> String {
-    if n >= 100_000_000 { return String(format: "%.0f 亿", n / 100_000_000) }
-    if n >= 10_000 { return String(format: "%.0f 万", n / 10_000) }
+    if n >= 100_000_000 { return String(format: "%.2f 亿", n / 100_000_000) }
+    if n >= 1_000_000 { return String(format: "%.0f 万", n / 10_000) }
     return String(format: "%.0f", n)
 }
 
@@ -354,75 +596,210 @@ let GRID_RIGHT: CGFloat = 16
 let MENU_MIN_W: CGFloat = 340
 let MENU_MAX_W: CGFloat = 470
 
+/// 名称列宽：按这一轮要显示的行里最长的名字量（下限 148）。写死 148 会把导入账号的长名字截断
+var NAME_COL_W: CGFloat = 148
+
+func nameColWidth(_ apps: [InvApp]) -> CGFloat {
+    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .medium)]
+    return apps.reduce(148) { max($0, ($1.name as NSString).size(withAttributes: attrs).width + 8) }
+}
+
 /// 菜单里最近三条活动，一行一句
 func campaignLines(_ campaigns: [Campaign]) -> [String] {
-    campaigns.suffix(3).reversed().map { c in
+    var seen = Set<String>()
+    let live = campaigns.reversed().filter { c in
+        guard !c.text.contains("已结束") else { return false }
+        return seen.insert(c.text).inserted   // 同一活动被两张页都抓到，只显示一次
+    }
+    return live.prefix(3).map { c in
         let text = c.text.count > 40 ? String(c.text.prefix(40)) + "…" : c.text
         return "\(c.source)：\(text)"
     }
 }
 
-/// 菜单宽度由最宽的一项决定。纯文本行（到期/消耗/动作）比自定义行长，行宽必须跟着它走，
-/// 否则右边距空出一截，六条进度条看着短一截。78 = 系统左缩进 42 + 右侧内边距与滚动条余量。
-func menuRowWidth(detailLines: [String], apps: [InvApp], campaigns: [Campaign]) -> CGFloat {
-    var texts = Array(detailLines.dropFirst()) + campaignLines(campaigns)
-    let unreadable = apps.filter { $0.total == nil }
-    if !unreadable.isEmpty {
-        texts.append("读不到余额：" + unreadable.map { $0.name }.joined(separator: "、"))
+/// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "kimi",
+                    "zcode", "deepseek", "trae", "doubao", "opencode"]
+
+/// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
+/// 返回 (家族, 家族内序号)，非数字后缀排在家族末尾（9），家族本体是 -1。
+func appFamily(_ key: String) -> (String, Int) {
+    for base in ["zcode", "qoder"] {
+        if key == base { return (base, -1) }
+        if key.hasPrefix(base + "-") {
+            return (base, Int(key.dropFirst(base.count + 1)) ?? 9)
+        }
     }
-    texts += ["立即领一次", "看今天的记录", "关于 续杯", "退出"]
-    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0)]
-    let widest = texts
-        .map { (($0 as NSString).size(withAttributes: attrs).width).rounded(.up) + 78 }
-        .max() ?? MENU_MIN_W
-    return min(max(widest, MENU_MIN_W), MENU_MAX_W)
+    return (key, -1)
+}
+
+func appPriority(_ app: InvApp) -> Int {
+    let (base, n) = appFamily(app.key)
+    guard let i = APP_PRIORITY.firstIndex(of: base) else { return APP_PRIORITY.count * 10 }
+    return i * 10 + (n < 0 ? 0 : min(n + 1, 9))
+}
+
+/// 同一家多行（几个 Qoder 账号）优先级会并列，按 key 收尾保证每次顺序一样
+func appSortLess(_ a: InvApp, _ b: InvApp) -> Bool {
+    let (pa, pb) = (appPriority(a), appPriority(b))
+    return pa == pb ? a.key < b.key : pa < pb
+}
+
+func appIsDead(_ app: InvApp) -> Bool {
+    // 过期、用完、上次读数、读不到、实际用不了：都折进「已失效 / 读不到」，主区只留还能用的行
+    let expired = (app.expires_days ?? 0) < 0
+    let usedUp = app.remaining.map { $0 <= 0 } ?? false
+    let unreadable = app.total == nil && app.remaining == nil
+    return expired || usedUp || unreadable || app.stale == true || app.usable == false
+}
+
+/// Qoder 是主对象：主区始终留一行（桌面端正在用的账号优先，没有就用第一个有数字的账号）。
+/// 其余用完/失效的账号照常折叠——2026-11-23 使用者问「额度已经用完的为什么没有收起来」。
+func qoderPrimary(_ apps: [InvApp]) -> String? {
+    let rows = apps.filter { appFamily($0.key).0 == "qoder" && $0.key != "qoder-hint" }
+    if let using = rows.first(where: {
+        ($0.expires ?? "").hasPrefix("桌面端在用") && $0.remaining != nil
+    }) { return using.key }
+    return rows.first(where: { $0.remaining != nil })?.key
+}
+
+/// 主区 / 折叠区分行的唯一入口：rebuildMenu、--render-rows 都走这里，判据不会两处漂移
+func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
+    let sorted = apps.sorted(by: appSortLess)
+    let keep = qoderPrimary(apps)
+    var active: [InvApp] = [], dead: [InvApp] = []
+    for a in sorted {
+        if appIsDead(a) && a.key != keep { dead.append(a) } else { active.append(a) }
+    }
+    // 主区顺序：Qoder 各账号置顶，其余按剩余积分从少到多（2026-11-24 使用者要求「倒数排列」，快用完的排前面）
+    let qoderRows = active.filter { appFamily($0.key).0 == "qoder" }
+    let others = active.filter { appFamily($0.key).0 != "qoder" }.sorted {
+        let ra = $0.remaining ?? Double.greatestFiniteMagnitude
+        let rb = $1.remaining ?? Double.greatestFiniteMagnitude
+        return ra == rb ? $0.key < $1.key : ra < rb
+    }
+    active = qoderRows + others
+    // 主对象置顶：Qoder 桌面端正在用的那一行排在家族最前，别让另一账号抢在上面
+    if let keep, let i = active.firstIndex(where: { $0.key == keep }), i > 0 {
+        active.insert(active.remove(at: i), at: 0)
+    }
+    return (active, dead)
+}
+
+func modelIsEnded(_ model: FreeModel, now: Date) -> Bool {
+    guard let end = modelEndDate(model) else { return false }
+    return end <= now
+}
+
+func freeModelSummary(_ model: FreeModel, now: Date) -> String {
+    if let days = modelDaysLeft(model, now: now) {
+        return "\(model.name) 免费还剩 \(days) 天 · \(model.end_text ?? "")"
+    }
+    if model.status == "open" { return "\(model.name) 持续免费 · 未公布截止" }
+    return "\(model.name) 读数不可用"
+}
+
+/// 主菜单宽度只按常驻内容量：动作项、有效额度行、折叠标题。明细挪进子菜单后不再撑宽主菜单。
+func menuRowWidth(apps: [InvApp], deadCount: Int, hasDetail: Bool) -> CGFloat {
+    var widest: CGFloat = 0
+    let actionAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0)]
+    for text in ["立即领一次", "看今天的记录", "关于 续杯", "退出", "切换 Qoder 登录账号", "今日与统计"] {
+        widest = max(widest, (text as NSString).size(withAttributes: actionAttrs).width + 78)
+    }
+    if deadCount > 0 {
+        let text = "已失效 / 读不到 \(deadCount) 项"
+        widest = max(widest, (text as NSString).size(withAttributes: actionAttrs).width + 78)
+    }
+    if hasDetail {
+        widest = max(widest, ("到期与活动" as NSString).size(withAttributes: actionAttrs).width + 78)
+    }
+    NAME_COL_W = nameColWidth(apps)
+    for app in apps {
+        let valueW = AppBarRow.valueText(app).size().width
+        widest = max(widest, GRID_TEXT_X + NAME_COL_W + valueW + GRID_RIGHT)
+    }
+    return min(max(ceil(widest), MENU_MIN_W), MENU_MAX_W)
 }
 
 /// 菜单头：粗体结论 + 一行补充
 final class HeaderRow: NSView {
+    private var head: String
+    private var sub: String
+    private let textW: CGFloat
+    private let subH: CGFloat
+    private let headFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private let subFont = NSFont.systemFont(ofSize: 11)
+
     init(head: String, sub: String, width: CGFloat) {
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 44))
-        let textW = width - GRID_TEXT_X - GRID_RIGHT
-        let title = NSTextField(labelWithString: head)
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-        title.textColor = .labelColor
-        title.lineBreakMode = .byTruncatingTail
-        title.frame = NSRect(x: GRID_TEXT_X, y: 23, width: textW, height: 18)
-        addSubview(title)
+        self.head = head
+        self.sub = sub
+        self.textW = width - GRID_TEXT_X - GRID_RIGHT
+        var h: CGFloat = 0
         if !sub.isEmpty {
-            let detail = NSTextField(labelWithString: sub)
-            detail.font = .systemFont(ofSize: 11)
-            detail.textColor = .secondaryLabelColor
-            detail.lineBreakMode = .byTruncatingTail
-            detail.frame = NSRect(x: GRID_TEXT_X, y: 6, width: textW, height: 15)
-            addSubview(detail)
+            let rect = (sub as NSString).boundingRect(
+                with: NSSize(width: self.textW, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: NSFont.systemFont(ofSize: 11)])
+            h = min(ceil(rect.height), 62)   // 最多约 4 行
         }
+        self.subH = h
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 30 + h))
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// 菜单开着时数据更新：只换文字重画，不动菜单结构（高度按第一次算好的，长文最多 4 行）
+    func update(head: String, sub: String) {
+        self.head = head
+        self.sub = sub
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        (head as NSString).draw(at: NSPoint(x: GRID_TEXT_X, y: 12 + subH),
+                                withAttributes: [.font: headFont, .foregroundColor: NSColor.labelColor])
+        if !sub.isEmpty {
+            (sub as NSString).draw(with: NSRect(x: GRID_TEXT_X, y: 6, width: textW, height: subH),
+                                   options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                   attributes: [.font: subFont,
+                                                .foregroundColor: NSColor.secondaryLabelColor])
+        }
+    }
 }
 
-/// 图例：三个渐变圆点 + 文字
-final class LegendRow: NSView {
+/// 小节标题行：灰色小标题；「额度」节把图例内联在标题右侧
+/// （2026-10-25 从菜单底部挪上来：图例离进度条太远等于没有）
+final class SectionRow: NSView {
+    private let title: String
+    private let legend: Bool
     private let items: [(String, NSColor, NSColor)] = [
         ("买的", .systemBlue, .systemCyan),
         ("送的", .systemGreen, .systemMint),
         ("已用", .tertiaryLabelColor, .quaternaryLabelColor),
     ]
 
-    init(width: CGFloat) {
+    init(title: String, legend: Bool = false, width: CGFloat) {
+        self.title = title
+        self.legend = legend
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 18))
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]
+        var x = GRID_TEXT_X
+        (title as NSString).draw(at: NSPoint(x: x, y: 4), withAttributes: titleAttrs)
+        guard legend else { return }
+        x += (title as NSString).size(withAttributes: titleAttrs).width + 12
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11),
+            .font: NSFont.systemFont(ofSize: 10),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
-        var x: CGFloat = GRID_TEXT_X
         for (text, start, end) in items {
-            let dot = NSRect(x: x, y: (bounds.height - 8) / 2, width: 8, height: 8)
+            let dot = NSRect(x: x, y: 5.5, width: 7, height: 7)
             let path = NSBezierPath(ovalIn: dot)
             if let gradient = NSGradient(starting: start, ending: end) {
                 gradient.draw(in: path, angle: -60)
@@ -430,11 +807,9 @@ final class LegendRow: NSView {
                 start.setFill()
                 path.fill()
             }
-            x += 8 + 5
-            let size = (text as NSString).size(withAttributes: attrs)
-            (text as NSString).draw(at: NSPoint(x: x, y: (bounds.height - size.height) / 2),
-                                    withAttributes: attrs)
-            x += size.width + 14
+            x += 7 + 4
+            (text as NSString).draw(at: NSPoint(x: x, y: 5), withAttributes: attrs)
+            x += (text as NSString).size(withAttributes: attrs).width + 10
         }
     }
 }
@@ -451,6 +826,7 @@ final class ProgressBarView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard !segments.isEmpty else { return }   // 过期/用完/读不到：不留空轨道抢眼
         let clip = NSBezierPath(roundedRect: bounds,
                                 xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         NSColor.separatorColor.withAlphaComponent(0.45).setFill()
@@ -475,52 +851,121 @@ final class ProgressBarView: NSView {
 
 /// 一家软件一行：图标 + 名称 + 剩余/总量 + 渐变细进度条（蓝=买的 绿=送的 灰=已用）
 final class AppBarRow: NSView {
+    private var app: InvApp
+    private let rowWidth: CGFloat
+
     init(app: InvApp, width: CGFloat) {
+        self.app = app
+        self.rowWidth = width
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+        render()
+    }
+
+    /// 菜单开着时只重画这一行自己的内容，不动菜单结构
+    /// （整张重建会把手指底下的菜单项抽走，2026-10-16 踩过）
+    func update(_ app: InvApp) {
+        guard app.key == self.app.key else { return }
+        self.app = app
+        subviews.forEach { $0.removeFromSuperview() }
+        render()
+    }
+
+    private func render() {
+        let width = rowWidth
         let barW = width - GRID_TEXT_X - GRID_RIGHT
+        // 过期/用完/上次读数/读不到的行整体弱化：图标变淡、名称和数值退到次要灰，不再抢眼
+        let expired = (app.expires_days ?? 0) < 0
+        let usedUp = app.remaining.map { $0 <= 0 } ?? false
+        let stale = app.stale == true
+        let unreadable = app.total == nil && app.remaining == nil
+        let dead = expired || usedUp || stale || unreadable || app.usable == false
         if let path = app.app, let icon = appIcon(path) {
             let iv = NSImageView(frame: NSRect(x: GRID_ICON_X, y: 25, width: 18, height: 18))
             iv.image = icon
+            iv.alphaValue = dead ? 0.45 : 1
             addSubview(iv)
         }
         let label = NSTextField(labelWithString: app.name)
         label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .labelColor
+        label.textColor = dead ? .secondaryLabelColor : .labelColor
         label.lineBreakMode = .byTruncatingTail
-        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: 148, height: 18)
+        // 名称列按「全局最长名字」留位会把数值挤窄（CodeBuddy「积分」的「分」就被截掉过）：
+        // 数值需要的宽度优先，名称最多让到 120pt，名字太长就截名字，数字必须完整
+        let valueStr = Self.valueText(app)
+        let valueW = ceil(valueStr.size().width)
+        let nameW = min(NAME_COL_W, max(120, barW - valueW - 6))
+        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: nameW, height: 18)
         addSubview(label)
 
-        let value = NSTextField(labelWithAttributedString: Self.valueText(app))
+        let value = NSTextField(labelWithAttributedString: valueStr)
         value.alignment = .right
-        value.frame = NSRect(x: GRID_TEXT_X + 148, y: 25,
-                             width: barW - 148, height: 18)
+        value.lineBreakMode = .byClipping
+        value.frame = NSRect(x: GRID_TEXT_X + nameW, y: 25,
+                             width: barW - nameW, height: 18)
         addSubview(value)
 
         if let expires = app.expires, !expires.isEmpty {
-            let when = NSTextField(labelWithString: expires)
+            let known = app.remaining != nil
+            let usedUp = known && (app.remaining ?? 0) <= 0
+            let days = app.expires_days
+            var text = expires
+            var color = NSColor.secondaryLabelColor   // 接口没给有效期时保持中性灰
+            if stale {
+                if !text.contains("上次读数") { text += "（上次读数）" }
+                color = .tertiaryLabelColor
+            } else if let days, days < 0 {
+                text += "（已过期）"
+                color = .tertiaryLabelColor
+            } else if usedUp {
+                text = expires.contains("用完") ? expires : "额度已用完"
+                color = .tertiaryLabelColor
+            } else if known, days != nil {
+                color = .systemGreen
+                if let days, days < 1 {
+                    text += "（还剩 \(max(1, Int(ceil(days * 24)))) 小时）"
+                } else if let days, days <= 7 {
+                    text += String(format: "（%.0f 天后）", days)
+                }
+            }
+            // 掉登录/网络这类短原因直接放在第二行开头，别只藏在旁边提示里
+            if known, let s = app.state_text, !s.isEmpty {
+                text = "\(s) · \(text)"
+                color = .systemOrange
+            }
+            let when = NSTextField(labelWithString: text)
             when.font = .systemFont(ofSize: 10.5)
-            when.textColor = .secondaryLabelColor
+            when.textColor = color
             when.lineBreakMode = .byTruncatingTail
             when.frame = NSRect(x: GRID_TEXT_X, y: 11, width: barW, height: 12)
             addSubview(when)
         }
 
         var fractions: [(Double, NSColor, NSColor)] = []
-        if app.quota_known == false {
-            // 没有周期总量：有余额就画满格，余额为 0 就空着，别画成满格
-            if (app.remaining ?? 0) > 0 {
-                fractions = [(1.0, .systemGreen, .systemMint)]
-            }
-        } else if let total = app.total, total > 0 {
+        if dead {
+            fractions = []          // 过期/用完：不画额度段，别留一条满格灰条抢眼
+        } else if let rawTotal = app.basis ?? app.total, rawTotal > 0 {
+            let total = rawTotal
             let remaining = min(app.remaining ?? 0, total)
-            let purchasedRemaining = min(app.purchased ?? 0, remaining)
-            let giftedRemaining = max(remaining - purchasedRemaining, 0)
+            let purchasedRemaining: Double
+            let giftedRemaining: Double
+            if let pr = app.purchased_remaining, let gr = app.gifted_remaining {
+                // 有分池余额就照实画（Qoder：套餐=买的蓝、加油包=送的绿），别拿总量反推——
+                // 反推会把「送的还剩 100、买的还剩 1612」整条画成蓝色
+                purchasedRemaining = min(pr, remaining)
+                giftedRemaining = max(min(gr, remaining - purchasedRemaining), 0)
+            } else {
+                purchasedRemaining = min(app.purchased ?? 0, remaining)
+                giftedRemaining = max(remaining - purchasedRemaining, 0)
+            }
             let used = max(total - remaining, 0)
             fractions = [
                 (purchasedRemaining / total, .systemBlue, .systemCyan),
                 (giftedRemaining / total, .systemGreen, .systemMint),
                 (used / total, .tertiaryLabelColor, .quaternaryLabelColor),
             ]
+        } else if (app.remaining ?? 0) > 0 {
+            // 没有总量：有余额就画满格，余额为 0 就空着，别画成满格
+            fractions = [(1.0, .systemGreen, .systemMint)]
         }
         let bar = ProgressBarView(frame: NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 5),
                                   segments: fractions)
@@ -529,37 +974,132 @@ final class AppBarRow: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// 数字用等宽中黑、前后缀用次要灰，六行的数值才会在同一列上立得住
+    /// 数值列：有总量的行把百分比放最前（扫读），绝对数跟在后面（精读）；
+    /// 剩余低于 20% 数字转琥珀、低于 5% 转红——快用完的行一眼就能挑出来。
+    /// 属性字符串自带的段落样式会盖掉 NSTextField.alignment，右对齐必须写在最后。
     static func valueText(_ app: InvApp) -> NSAttributedString {
         let unit = app.unit ?? ""
         let out = NSMutableAttributedString()
         let dim: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5),
+            .font: NSFont.systemFont(ofSize: 11),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
+        let expired = (app.expires_days ?? 0) < 0
+        let usedUp = app.remaining.map { $0 <= 0 } ?? false
+        let stale = app.stale == true
+        let unusable = app.usable == false
+        var strongColor = (expired || usedUp || stale || unusable) ? NSColor.secondaryLabelColor : .labelColor
+        let denom = app.basis ?? app.total   // 百分比的分母（Qoder 有套餐时=套餐总量+加油包剩余的）
+        // 只要有总量就按比例上色（Trae/MiniMax 这类 quota_known=false 的也一并算）
+        if !expired, !usedUp, !stale, !unusable, let total = denom, total > 0,
+           let remaining = app.remaining {
+            let pct = remaining / total
+            if pct < 0.05 { strongColor = .systemRed }
+            else if pct < 0.20 { strongColor = .systemOrange }
+        }
         let strong: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
-            .foregroundColor: NSColor.labelColor,
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: strongColor,
+        ]
+        let big: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: strongColor,
         ]
         func add(_ s: String, _ a: [NSAttributedString.Key: Any]) {
             out.append(NSAttributedString(string: s, attributes: a))
         }
-        guard let remaining = app.remaining else {
-            if unit == "%" { add("读不到", dim) }
-            return out
+        if let days = app.expires_days, days < 0 {
+            add("已过期", [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                          .foregroundColor: NSColor.secondaryLabelColor])
+            return out.finalize()
         }
-        add("剩 ", dim)
+        guard let remaining = app.remaining else {
+            // 没数字时优先把短原因摆出来（掉登录/没接口/没接 Go），别只写「读不到」
+            if let s = app.state_text, !s.isEmpty {
+                add(s, [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                        .foregroundColor: NSColor.systemOrange])
+            } else {
+                // quota_known=false 又没数字：接口确认「名下没套餐/没额度」的说明行，不是读不到
+                add(app.quota_known == false ? "—" : "读不到", dim)
+            }
+            return out.finalize()
+        }
         if unit == "%" {
-            add(String(format: "%.0f", remaining), strong)
+            add(String(format: "%.0f", remaining), big)
             add("%", dim)
-        } else if app.quota_known == false {
-            add(fmtAmount(remaining), strong)
-            add(" \(unit)", dim)
-        } else if let total = app.total {
+        } else if let total = denom, total > 0 {
+            let pct = max(0, min(remaining / total, 1))
+            add(String(format: "%.0f", pct * 100), big)
+            add("%", dim)
+            add(" · ", dim)
             add("\(fmtAmount(remaining)) / \(fmtAmount(total))", strong)
             add(" \(unit)", dim)
+        } else {
+            add(fmtAmount(remaining), strong)
+            add(" \(unit)", dim)
         }
-        // 属性字符串自带的段落样式会盖掉 NSTextField.alignment，右对齐必须写在这里
+        return out.finalize()
+    }
+}
+
+/// 免费模型活动一行：模型名 + 还剩几天 + 截止时间（结束转灰弱化；未公布截止的持续免费为绿）
+final class FreeModelRow: NSView {
+    init(model: FreeModel, width: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 38))
+        let barW = width - GRID_TEXT_X - GRID_RIGHT
+        let now = Date()
+        let ended = modelEndDate(model).map { $0 <= now } ?? false
+        let name = NSTextField(labelWithString: model.name)
+        name.font = .systemFont(ofSize: 12.5, weight: .medium)
+        name.textColor = ended ? .secondaryLabelColor : .labelColor
+        name.lineBreakMode = .byTruncatingTail
+        name.frame = NSRect(x: GRID_TEXT_X, y: 18, width: 190, height: 17)
+        addSubview(name)
+
+        let status = NSTextField(labelWithString: "")
+        status.alignment = .right
+        status.font = .systemFont(ofSize: 11, weight: .medium)
+        status.frame = NSRect(x: GRID_TEXT_X + 190, y: 18, width: barW - 190, height: 16)
+        addSubview(status)
+
+        let detail = NSTextField(labelWithString: "")
+        detail.font = .systemFont(ofSize: 10.5)
+        detail.lineBreakMode = .byTruncatingTail
+        detail.frame = NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 12)
+        addSubview(detail)
+
+        if let end = modelEndDate(model) {
+            let when = model.end_text ?? ""
+            if end <= now {
+                status.stringValue = "已结束"
+                status.textColor = .secondaryLabelColor
+                detail.stringValue = "免费期已于 \(when) 结束"
+                detail.textColor = .tertiaryLabelColor
+            } else {
+                let days = modelDaysLeft(model, now: now) ?? 0
+                status.stringValue = days <= 0 ? "今天截止" : "还剩 \(days) 天"
+                status.textColor = .systemGreen
+                detail.stringValue = "免费期至 \(when)"
+                detail.textColor = .systemGreen
+            }
+        } else {
+            let open = model.status == "open"
+            status.stringValue = open ? "持续免费" : "读不到"
+            status.textColor = open ? .systemGreen : .secondaryLabelColor
+            let note = model.note ?? ""
+            detail.stringValue = note.isEmpty
+                ? (open ? "官方未公布截止时间" : "本次没抓到活动页") : note
+            detail.textColor = open ? .systemGreen : .secondaryLabelColor
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+extension NSAttributedString {
+    /// 统一在最后附加右对齐段落样式（数值列右对齐必须写在属性串里）
+    func finalize() -> NSAttributedString {
+        let out = mutableCopy() as! NSMutableAttributedString
         let para = NSMutableParagraphStyle()
         para.alignment = .right
         out.addAttribute(.paragraphStyle, value: para,
@@ -569,6 +1109,7 @@ final class AppBarRow: NSView {
 }
 
 /// 前台 App 的 bundle id → 盘查里的 key 和图标路径
+/// key 可以对应盘查里的多行（ZCode 双桶是 zcode-0 / zcode-1，按前缀归成一家）
 let SUPPORTED: [String: (key: String, path: String)] = [
     "com.qodercn.app": ("qoder", "/Applications/Qoder CN.app"),
     "cn.trae.app": ("trae", "/Applications/Trae CN.app"),
@@ -576,7 +1117,67 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.moonshot.kimichat": ("kimi", "/Applications/Kimi.app"),
     "dev.zcode.app": ("zcode", "/Applications/ZCode.app"),
     "com.deepseek.dsh": ("deepseek", "/Applications/DeepSeek Harness.app"),
+    "com.tencent.codebuddycn": ("codebuddy", "/Applications/CodeBuddy CN.app"),
 ]
+
+/// 一家多行的（ZCode 双模型）把两个百分比上下堆叠画成一张图，
+/// 连 App 图标一起塞进状态按钮：菜单栏横向寸土寸金，" 95%·97%" 约 70pt，
+/// 堆叠只要 ~30pt。
+/// 注意**不能设 isTemplate**：模板图会把彩色图标糊成单色块（ZCode 的白 Z 直接消失）。
+/// 改成按当前外观选字色（浅色菜单栏黑字、深色白字），并监听系统深浅色切换重画。
+/// 图标 + 一行数字画成一张图：比「图标 + 文本标题」少掉系统在两者之间留的空，
+/// 菜单栏能窄约 10pt（2026-11-08 使用者嫌两项之间的空太宽，实测系统每项固定左右各 8pt，只能从内容里省）
+func quotaImage(text: String, icon: NSImage?, appearance: NSAppearance? = nil) -> NSImage? {
+    // 字色必须按「菜单栏当前外观」解析：以前手选白/黑，取不到外观时默认浅色 → 深色菜单栏上是黑字，
+    // 状态项刚重建的那一下就会看到黑数字（2026-11-13 使用者问「为什么有时候是黑色」）
+    let look = appearance ?? NSApp.effectiveAppearance
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+    var attrs: [NSAttributedString.Key: Any] = [.font: font]
+    look.performAsCurrentDrawingAppearance {
+        attrs[.foregroundColor] = NSColor.labelColor
+    }
+    let s = text as NSString
+    let textW = ceil(s.size(withAttributes: attrs).width)
+    guard textW > 0 else { return nil }
+    let iconS: CGFloat = icon != nil ? 16 : 0
+    let gap: CGFloat = icon != nil ? 4 : 0
+    let h: CGFloat = 16
+    let image = NSImage(size: NSSize(width: iconS + gap + textW, height: h))
+    image.lockFocus()
+    if let icon { icon.draw(in: NSRect(x: 0, y: (h - iconS) / 2, width: iconS, height: iconS)) }
+    let textH = s.size(withAttributes: attrs).height
+    s.draw(at: NSPoint(x: iconS + gap, y: (h - textH) / 2), withAttributes: attrs)
+    image.unlockFocus()
+    return image
+}
+
+func stackedQuotaImage(pcts: [Int], icon: NSImage?, appearance: NSAppearance? = nil) -> NSImage? {
+    let look = appearance ?? NSApp.effectiveAppearance
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+    var attrs: [NSAttributedString.Key: Any] = [.font: font]
+    look.performAsCurrentDrawingAppearance {
+        attrs[.foregroundColor] = NSColor.labelColor
+    }
+    let texts = pcts.map { "\($0)%" as NSString }
+    guard let textW = texts.map({ $0.size(withAttributes: attrs).width }).max(),
+          textW > 0 else { return nil }
+    let lineH: CGFloat = 10.5
+    let iconS: CGFloat = icon != nil ? 16 : 0
+    let gap: CGFloat = icon != nil ? 4 : 0
+    let size = NSSize(width: ceil(iconS + gap + textW), height: lineH * 2 + 1)
+    let image = NSImage(size: size)
+    image.lockFocus()
+    if let icon {
+        icon.draw(in: NSRect(x: 0, y: (size.height - iconS) / 2, width: iconS, height: iconS))
+    }
+    let x = iconS + gap
+    for (i, t) in texts.enumerated() where i < 2 {
+        t.draw(at: NSPoint(x: x, y: size.height - lineH * CGFloat(i + 1) - 1),
+               withAttributes: attrs)
+    }
+    image.unlockFocus()
+    return image
+}
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem?
@@ -584,13 +1185,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var running = false
     var snapshot: Status?
     var timer: Timer?
+    var balanceTimer: Timer?   // 余额分级刷新单独一个 tick：主定时器 60 秒会稀释 15/30/120 秒
     var headText = ""
     var subText = ""
     var detailLines: [String] = []
+    var rowViews: [String: AppBarRow] = [:]   // 主区/折叠区建出来的行，菜单开着时原地更新数值
+    var headerRow: HeaderRow?
     var activeKey: String?
     var activePath: String?
     var lastBalance: [String: Date] = [:]
     var balanceProcess: Process?
+    var switchProcess: Process?
+    var switching = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // 只留一份：已经有一个在跑，就把它的图标叫出来，然后这份退出
@@ -611,6 +1217,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 只要横幅权限；用户没点允许就一条都不发
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        // 系统深浅色切换：堆叠图的字色是按外观画的，切了要立刻重画
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(themeChanged),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
         // 刚启动时 frontmostApplication 可能还是自己，多等两次再认
         for delay in [1.5, 5.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -622,19 +1232,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        // .common 模式：菜单开着时定时器也要走，领到/消耗的数字才能原地刷新
+        // （scheduledTimer 只挂默认模式，菜单跟踪期间不触发，面板会一直停在打开那一刻）
+        let slow = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.activeKey == nil, let front = NSWorkspace.shared.frontmostApplication {
                 self.handleActive(bundle: front.bundleIdentifier, path: front.bundleURL?.path)
             }
             self.refresh()
         }
+        RunLoop.main.add(slow, forMode: .common)
+        timer = slow
+        // 余额分级刷新单独用 15 秒 tick：主定时器 60 秒一次，会把
+        // 15/30/120 秒的间隔全稀释成 60 秒（README 的口径与运行时对不上）。
+        // 只在正在使用某家软件时才刷，图标藏起来时不做无谓的网络请求。
+        let fast = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self, self.activeKey != nil else { return }
+            self.refreshBalance(force: false)
+        }
+        RunLoop.main.add(fast, forMode: .common)
+        balanceTimer = fast
     }
 
     /// 使用者切到哪个受支持的 App，就把菜单栏换成它的剩余百分比
     @objc func appActivated(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         handleActive(bundle: app?.bundleIdentifier, path: app?.bundleURL?.path)
+        refresh()
+    }
+
+    @objc func themeChanged() {
         refresh()
     }
 
@@ -651,10 +1278,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 只刷新当前前台这家的余额；Qoder 要起 QoderWake（约 8 秒），所以间隔放长
+    /// 只刷新当前前台这家的余额。间隔按数据源成本分级：
+    /// 读本地缓存零网络 → 10 秒（现在没有这种家了）；直连接口一次 0.3~1 秒 → 15 秒（zcode 2026-11-04 起也走接口）；
+    /// kimi 的 token 15 分钟一换、每次都要写回凭据文件 → 30 秒；
+    /// qoder 要起停 QoderWake（约 8 秒）→ 120 秒。
     func refreshBalance(force: Bool = false) {
         guard let key = activeKey, balanceProcess == nil else { return }
-        let interval: TimeInterval = key == "qoder" ? 180 : 45
+        let interval: TimeInterval
+        switch key {
+        case "kimi": interval = 30
+        case "qoder": interval = 120
+        default: interval = 15
+        }
         if !force, let last = lastBalance[key], Date().timeIntervalSince(last) < interval { return }
         lastBalance[key] = Date()
         let task = Process()
@@ -678,10 +1313,48 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func percent(_ app: InvApp) -> Int? {
-        guard app.quota_known != false else { return nil }
         if app.unit == "%" { return Int((app.remaining ?? 0).rounded()) }
-        guard let total = app.total, total > 0, let remaining = app.remaining else { return nil }
-        return Int((remaining / total * 100).rounded())
+        let total = app.basis ?? app.total ?? 0
+        guard total > 0, let remaining = app.remaining else { return nil }
+        return Int((min(remaining, total) / total * 100).rounded())
+    }
+
+    /// 当前在用的那家额度 ≤20% 弹通知；≤5% 再弹一次。每档每天只发一次，重启也不重复。
+    func notifyLowQuota(_ apps: [InvApp]) {
+        guard let active = activeKey else { return }
+        let family = appFamily(active).0
+        var rows = apps.filter {
+            appFamily($0.key).0 == family && $0.remaining != nil && $0.usable != false
+        }
+        if family == "qoder", let primary = qoderPrimary(apps) {
+            rows = rows.filter { $0.key == primary }
+        }
+        let defaults = UserDefaults.standard
+        var seen = defaults.stringArray(forKey: LOW_QUOTA_KEY) ?? []
+        let day = dayFormat.string(from: Date())
+        for app in rows {
+            guard let pct = percent(app), pct <= 20 else { continue }
+            let level = pct <= 5 ? "red" : "amber"
+            let token = "\(day)|\(app.key)|\(level)"
+            guard !seen.contains(token) else { continue }
+            seen.append(token)
+
+            let content = UNMutableNotificationContent()
+            content.title = "额度快用完了：\(app.name)"
+            var body = "只剩 \(pct)%"
+            if app.unit != "%", let total = app.basis ?? app.total, total > 0,
+               let remaining = app.remaining {
+                body += "（\(fmtAmount(remaining)) / \(fmtAmount(total)) \(app.unit ?? "")）"
+            }
+            body += "，用完前记得续上或换账号。"
+            content.body = body
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: UUID().uuidString,
+                                      content: content, trigger: nil),
+                withCompletionHandler: nil)
+        }
+        if seen.count > 200 { seen.removeFirst(seen.count - 200) }
+        defaults.set(seen, forKey: LOW_QUOTA_KEY)
     }
 
     func setStatusIcon(_ path: String?) {
@@ -693,12 +1366,28 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 今日进度这一项：没领齐是空心杯 + 数字；全部领齐是实心杯、不写字
+    func setStatusCup(filled: Bool, title: String) {
+        if let image = NSImage(systemSymbolName: filled ? "mug.fill" : "mug",
+                               accessibilityDescription: filled ? "今天已领齐" : "续杯") {
+            image.isTemplate = true
+            status?.button?.image = image
+        }
+        status?.button?.title = title
+    }
+
     func buildStatusItem() -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let image = NSImage(systemSymbolName: "mug.fill", accessibilityDescription: "续杯") {
             image.isTemplate = true
             item.button?.image = image
         }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        item.menu = menu
+        // 刚建出来的状态项还没挂进菜单栏，effectiveAppearance 会是浅色；下一拍再画一次
+        DispatchQueue.main.async { [weak self] in self?.refresh() }
         return item
     }
 
@@ -711,6 +1400,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         menuOpen = true
+        rebuildMenu()   // 打开瞬间按当前数据重建："正在领取…"和最新读数立刻反映
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -737,95 +1427,276 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    /// 一家多行的（ZCode 双模型）把两个百分比上下堆叠成两行小图省横向空间（见全局 stackedQuotaImage）
     func refresh() {
         snapshot = loadStatus()
         let inv = loadInventory()
         let campaigns = inv?.campaigns ?? []
+        let apps = inv?.apps ?? []
+        let freeModels = inv?.free_models ?? []
         let (title, head, sub, details) = compose(snapshot: snapshot, running: running,
-                                                  ledger: loadLedger(), campaigns: campaigns)
+                                                  ledger: loadLedger(), campaigns: campaigns,
+                                                  apps: apps, freeModels: freeModels)
         headText = head
         subText = sub
         detailLines = details
+        // 菜单开着时也把新数字推上去：只改现有行/头部的文字和进度条，
+        // 不增删菜单项（结构变化等下次打开再重排）
+        if menuOpen {
+            headerRow?.update(head: headText, sub: subText)
+            let (act, dead) = splitApps(apps)
+            for a in act { rowViews[a.key]?.update(a) }
+            for a in dead { rowViews["dead:" + a.key]?.update(a) }
+        }
         let freshList = freshCampaigns(campaigns, now: Date())
         notifyNewCampaigns(freshList)
+        notifyLowQuota(apps)
         let hasFresh = !freshList.isEmpty
-        if menuBarVisible(snapshot: snapshot, now: Date(), hasCampaign: hasFresh) || activeKey != nil {
+        let hasExpiring = apps.contains {
+            guard let days = $0.expires_days, days >= 0 else { return false }
+            return days <= 3 && ($0.remaining ?? 0) > 0
+        } || freeModels.contains {
+            guard let days = modelDaysLeft($0, now: Date()) else { return false }
+            return days <= 3
+        }
+        if menuBarVisible(snapshot: snapshot, now: Date(), hasCampaign: hasFresh,
+                          hasExpiring: hasExpiring) || activeKey != nil {
             if status == nil { status = buildStatusItem() }
-            if let key = activeKey,
-               let app = inv?.apps.first(where: { $0.key == key }) {
-                if let pct = percent(app) {
-                    status?.button?.title = " \(pct)%"
-                } else if let remaining = app.remaining {
-                    status?.button?.title = " \(fmtAmount(remaining)) \(app.unit ?? "")"
-                } else {
-                    status?.button?.title = " —"
+            if let key = activeKey {
+                let allRows = (inv?.apps ?? []).filter {
+                    $0.key == key || $0.key.hasPrefix(key + "-")
                 }
-                setStatusIcon(activePath ?? app.app)
-            } else if activeKey != nil {
-                status?.button?.title = " —"
-                setStatusIcon(activePath)
+                var rows = allRows
+                if key == "qoder" {
+                    // 桌面端当前在用、而且是导入账号（实时值）时优先显示它；
+                    // 否则显示自动领那个账号，不把别的账号当当前值
+                    if let using = allRows.first(where: {
+                        $0.key.hasPrefix("qoder-") && $0.key != "qoder-hint"
+                            && ($0.expires ?? "").hasPrefix("桌面端在用")
+                    }) {
+                        rows = [using]
+                    } else {
+                        rows = allRows.filter { $0.key == "qoder" }
+                    }
+                }
+                if rows.isEmpty {
+                    status?.button?.title = " —"
+                    setStatusIcon(activePath)
+                } else {
+                    // 双桶套餐（ZCode 两个模型）各自有百分比：堆叠成两行小图省横向空间，
+                    // 其余照旧用文本标题
+                    let pcts = rows.compactMap { percent($0) }
+                    if pcts.count == rows.count {
+                        if pcts.count == 2,
+                           let img = stackedQuotaImage(
+                               pcts: pcts,
+                               icon: appIcon(activePath ?? rows.first?.app ?? ""),
+                               appearance: status?.button?.effectiveAppearance) {
+                            status?.button?.title = ""
+                            status?.button?.image = img
+                        } else if let img = quotaImage(
+                            text: pcts.map { "\($0)%" }.joined(separator: "·"),
+                            icon: appIcon(activePath ?? rows.first?.app ?? ""),
+                            appearance: status?.button?.effectiveAppearance) {
+                            status?.button?.title = ""
+                            status?.button?.image = img
+                        } else {
+                            status?.button?.title = " " + pcts.map { "\($0)%" }.joined(separator: "·")
+                            setStatusIcon(activePath ?? rows.first?.app)
+                        }
+                    } else if let remaining = rows.first?.remaining,
+                              let img = quotaImage(
+                                text: "\(fmtAmount(remaining))\(rows.first?.unit ?? "")",
+                                icon: appIcon(activePath ?? rows.first?.app ?? ""),
+                                appearance: status?.button?.effectiveAppearance) {
+                        status?.button?.title = ""
+                        status?.button?.image = img
+                    } else {
+                        status?.button?.title = " —"
+                        setStatusIcon(activePath ?? rows.first?.app)
+                    }
+                }
+            } else if allClaimed(snapshot, running: running, now: Date()) {
+                setStatusCup(filled: true, title: "")
             } else {
-                status?.button?.title = title
-                setStatusIcon(nil)
+                setStatusCup(filled: false, title: title)
             }
             if !menuOpen { rebuildMenu() }
             refreshBalance()
-        } else if let item = status {
+        } else if let item = status, !menuOpen {
+            // 菜单开着时先不摘：正在看的菜单被抽走比多挂 60 秒更难受，关掉后下一拍再摘
             NSStatusBar.system.removeStatusItem(item)
             status = nil
         }
     }
 
-    /// 主菜单：一句话结论 + 每家一条彩色进度条 + 到期/消耗 + 动作
+    /// 主菜单：结论 →「额度」→「详情」→「操作」→ 关于/退出，四段各有明确归口。
+    /// 就地清空重建（不换 NSMenu 对象）：menuWillOpen 时刷新也不会打断菜单。
     func rebuildMenu() {
-        guard let status else { return }
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
+        guard let status, let menu = status.menu else { return }
+        menu.removeAllItems()
+        rowViews.removeAll()
+        headerRow = nil
         let inv = loadInventory()
         let apps = inv?.apps ?? []
         let campaigns = inv?.campaigns ?? []
-        let unreadable = apps.filter { $0.total == nil }
-        let cLines = campaignLines(campaigns)
-        let rowW = menuRowWidth(detailLines: detailLines, apps: apps, campaigns: campaigns)
+        let freeModels = inv?.free_models ?? []
+        let now = Date()
+        let (activeApps, deadApps) = splitApps(apps)
+        let expiries = upcomingExpiries(loadLedger(), now: now)
+        let expiryByKey = expiriesByKey(expiries)
+        let activeModels = freeModels.filter { !modelIsEnded($0, now: now) }
+            .sorted { (modelEndDate($0) ?? .distantFuture) < (modelEndDate($1) ?? .distantFuture) }
+        let endedModels = freeModels.filter { modelIsEnded($0, now: now) }
+        let deadCount = deadApps.count + endedModels.count
+        var detailTexts = Array(detailLines.dropFirst())
+        detailTexts += activeModels.map { freeModelSummary($0, now: now) }
+        detailTexts += campaignLines(campaigns)
+        let rowW = menuRowWidth(apps: activeApps, deadCount: deadCount,
+                                hasDetail: !detailTexts.isEmpty)
 
         let header = NSMenuItem()
-        header.view = HeaderRow(head: headText, sub: subText, width: rowW)
+        header.title = "结论"          // 自定义视图本身不带标题，给自检树和辅助功能用
+        let headRow = HeaderRow(head: headText, sub: subText, width: rowW)
+        headerRow = headRow
+        header.view = headRow
+        // 悬停：还没过期的每一笔按到期时间依次列出来（补充行只写得出最早那一笔）
+        let allTip = expiryTooltip(expiries, service: nil, now: now)
+        if !allTip.isEmpty { header.toolTip = allTip }
         menu.addItem(header)
         menu.addItem(.separator())
 
-        for a in apps where a.total != nil {
-            let item = NSMenuItem()
-            item.view = AppBarRow(app: a, width: rowW)
-            item.toolTip = a.note
+        if !activeApps.isEmpty {
+            let section = NSMenuItem()
+            section.title = "额度"
+            section.view = SectionRow(title: "额度", legend: true, width: rowW)
+            menu.addItem(section)
+            for a in activeApps {
+                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now)
+                let item = NSMenuItem()
+                item.title = a.name         // 自定义视图没有可读标题，补上给辅助功能和自检树
+                let row = AppBarRow(app: rowApp, width: rowW)
+                rowViews[a.key] = row
+                item.view = row
+                item.toolTip = tip
+                menu.addItem(item)
+            }
+        }
+
+        // 「详情」组：所有只供查看的子菜单归在同一分组标题下，层级与命名口径一致
+        let detailSection = NSMenuItem()
+        detailSection.title = "详情"
+        detailSection.view = SectionRow(title: "详情", width: rowW)
+        menu.addItem(detailSection)
+
+        if deadCount > 0 {
+            let deadMenu = NSMenu(title: "已失效 / 读不到")
+            deadMenu.autoenablesItems = false
+            for a in deadApps {
+                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now)
+                let item = NSMenuItem()
+                item.title = a.name
+                let row = AppBarRow(app: rowApp, width: rowW)
+                rowViews["dead:" + a.key] = row
+                item.view = row
+                item.toolTip = tip
+                deadMenu.addItem(item)
+            }
+            for m in endedModels {
+                let item = NSMenuItem()
+                item.title = m.name
+                item.view = FreeModelRow(model: m, width: rowW)
+                item.toolTip = [m.note, m.url].compactMap { $0 }.filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                deadMenu.addItem(item)
+            }
+            let item = NSMenuItem(title: "已失效 / 读不到 \(deadCount) 项", action: nil, keyEquivalent: "")
+            item.isEnabled = true
+            item.submenu = deadMenu
             menu.addItem(item)
         }
-        if !unreadable.isEmpty {
-            let item = line("读不到余额：" + unreadable.map { $0.name }.joined(separator: "、"))
-            item.toolTip = unreadable.compactMap { a in a.note.map { "\(a.name)：\($0)" } }
-                .joined(separator: "\n")
+
+        if !detailTexts.isEmpty {
+            let detailMenu = NSMenu(title: "到期与活动")
+            detailMenu.autoenablesItems = false
+            for (i, text) in detailTexts.enumerated() {
+                let row = line(text)
+                // 「到期与活动」里的第一行就是到期汇总：悬停给出全部顺序，不用逐行往下扫
+                if i == 0, text.hasPrefix("到期："), !allTip.isEmpty { row.toolTip = allTip }
+                detailMenu.addItem(row)
+            }
+            let item = NSMenuItem(title: "到期与活动", action: nil, keyEquivalent: "")
+            item.isEnabled = true
+            item.submenu = detailMenu
             menu.addItem(item)
         }
-        if apps.contains(where: { $0.total != nil }) {
-            let legend = NSMenuItem()
-            legend.view = LegendRow(width: rowW)
-            menu.addItem(legend)
+
+        // 「今日与统计」：今日结论只认 compose() 产出的那一行，不再从 snapshot 重述一遍
+        //（一个信息只留一套实现）；下面追加累计已领、盘查新鲜度、凭据到期提醒。
+        let todayMenu = NSMenu(title: "今日与统计")
+        todayMenu.autoenablesItems = false
+        todayMenu.addItem(line(detailLines.first ?? "今天还没有结论"))
+        let claimedTotal = apps.compactMap { $0.claimed }.reduce(0, +)
+        if claimedTotal > 0 {
+            let since = inv?.claimed_since ?? ""
+            let suffix = since.isEmpty ? "" : "（自 \(since) 起）"
+            todayMenu.addItem(line("累计已领 \(Int(claimedTotal)) 分\(suffix)"))
         }
-        if detailLines.count > 1 {
-            menu.addItem(.separator())
-            for text in detailLines.dropFirst() { menu.addItem(line(text)) }
+        if let updated = inv?.updated_at {
+            todayMenu.addItem(line("盘查于 \(updated) 更新"))
         }
-        if !cLines.isEmpty {
-            menu.addItem(.separator())
-            for text in cLines { menu.addItem(line(text)) }
+        let credentials: [Credential] = inv?.credentials ?? []
+        for c in credentials where c.days <= 14 {
+            let d = max(0, Int(c.days.rounded()))
+            todayMenu.addItem(line("凭据：\(c.name) 约 \(d) 天后到期，\(c.hint)"))
         }
+        let todayItem = NSMenuItem(title: "今日与统计", action: nil, keyEquivalent: "")
+        todayItem.isEnabled = true
+        todayItem.submenu = todayMenu
+        menu.addItem(todayItem)
+
         menu.addItem(.separator())
-        menu.addItem(action("立即领一次", #selector(runOnce), symbol: "arrow.clockwise"))
+        // 「操作」组：所有能点的动作归在同一分组标题下，不再散落几段
+        let actionSection = NSMenuItem()
+        actionSection.title = "操作"
+        actionSection.view = SectionRow(title: "操作", width: rowW)
+        menu.addItem(actionSection)
+        if running {
+            let busy = action("正在领取…", #selector(runOnce), symbol: "hourglass")
+            busy.isEnabled = false
+            menu.addItem(busy)
+        } else {
+            menu.addItem(action("立即领一次", #selector(runOnce), symbol: "arrow.clockwise"))
+        }
+        let switchTargets = apps.filter { appFamily($0.key).0 == "qoder" && ($0.uid8?.isEmpty == false) }
+        if switchTargets.count >= 2 {
+            let sub = NSMenu(title: "切换 Qoder 登录账号")
+            sub.autoenablesItems = false
+            for a in switchTargets.sorted(by: appSortLess) {
+                // 没快照的不禁用：点它要能告诉使用者"下一步做什么"，点了没反应等于坏功能（2026-11-08 使用者踩过）
+                let item = NSMenuItem(title: a.switchable == true ? a.name : a.name + "（还差一步）",
+                                      action: #selector(switchQoderAccount(_:)), keyEquivalent: "")
+                item.target = self
+                item.isEnabled = !switching
+                item.representedObject = a.uid8
+                sub.addItem(item)
+            }
+            // 导入入口固定放在这里，不随「有没有还差一步的账号」忽隐忽现：
+            // 一个功能只留一个稳定入口，找得到才叫功能。
+            sub.addItem(.separator())
+            let how = NSMenuItem(title: "导入 Qoder 当前登录的账号…", action: #selector(importQoderNow), keyEquivalent: "")
+            how.target = self
+            how.isEnabled = !switching
+            sub.addItem(how)
+            let host = NSMenuItem(title: "切换 Qoder 登录账号", action: nil, keyEquivalent: "")
+            host.submenu = sub
+            host.isEnabled = true
+            menu.addItem(host)
+        }
         menu.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
         menu.addItem(.separator())
         menu.addItem(action("关于 续杯", #selector(about), symbol: "info.circle"))
         menu.addItem(action("退出", #selector(quit), symbol: "power"))
-        status.menu = menu
     }
 
     @objc func runOnce() {
@@ -859,6 +1730,101 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.messageText = "没能启动领积分"
             alert.informativeText = error.localizedDescription
             alert.runModal()
+        }
+    }
+
+    @objc func importQoderNow() {
+        guard !switching else { return }
+        switching = true
+        refresh()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: PYTHON)
+        task.arguments = [SCRIPT, "--import-qoder"]
+        task.currentDirectoryURL = URL(fileURLWithPath: PROJECT)
+        let out = Pipe()
+        let err = Pipe()
+        task.standardOutput = out
+        task.standardError = err
+        task.terminationHandler = { [weak self] term in
+            let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let why = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.switching = false
+                self.refresh()
+                let done = NSAlert()
+                done.messageText = term.terminationStatus == 0 ? "导入结果" : "没导入成功"
+                done.informativeText = (text.isEmpty ? why : text) + "\n\n回菜单再看，刚导入的这个账号就能切了。"
+                done.runModal()
+            }
+        }
+        do { try task.run() } catch {
+            switching = false
+            refresh()
+            let bad = NSAlert()
+            bad.messageText = "没能启动导入"
+            bad.informativeText = error.localizedDescription
+            bad.runModal()
+        }
+    }
+
+    @objc func switchQoderAccount(_ sender: NSMenuItem) {
+        guard let uid8 = sender.representedObject as? String, !switching else { return }
+        if let app = loadInventory()?.apps.first(where: { $0.uid8 == uid8 }), app.switchable != true {
+            let how = NSAlert()
+            how.messageText = "这个账号还没有登录快照"
+            how.informativeText = "切换要写回它当初登录时的那份凭据，所以得先登进它抓一次：\n"
+                + "1. 打开 Qoder，登出，用「\(sender.title.replacingOccurrences(of: "（还差一步）", with: ""))」这个账号登录一次；\n"
+                + "2. 回到这个菜单，点下面的「导入 Qoder 当前登录的账号…」；\n"
+                + "3. 这一项就会变成可切换。"
+            how.addButton(withTitle: "知道了")
+            how.runModal()
+            return
+        }
+        let ask = NSAlert()
+        ask.messageText = "把 Qoder 的登录切到 \(sender.title)？"
+        ask.informativeText = "这会改写 Qoder 自己的登录文件。它正在运行的话会先请它退出——没保存的对话和编辑可能丢；"
+            + "没在运行就直接写。写之前会把当前那份备份到同目录，出问题能还原。"
+        ask.addButton(withTitle: "确认切换（必要时退出 Qoder）")
+        ask.addButton(withTitle: "取消")
+        guard ask.runModal() == .alertFirstButtonReturn else { return }
+        switching = true
+        refresh()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: PYTHON)
+        task.arguments = [SCRIPT, "--switch-qoder", uid8, "--close-qoder"]
+        task.currentDirectoryURL = URL(fileURLWithPath: PROJECT)
+        let out = Pipe()
+        let err = Pipe()
+        task.standardOutput = out
+        task.standardError = err   // 报错只回 stdout 那句人话；stderr 留给真出问题的时候
+        task.terminationHandler = { [weak self] term in
+            let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let why = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let shown = text.isEmpty ? why : text
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.switching = false
+                self.refresh()
+                let done = NSAlert()
+                done.messageText = term.terminationStatus == 0 ? "切换结果" : "没切换成功"
+                done.informativeText = shown.isEmpty ? "脚本没写内容（退出码 \(term.terminationStatus)）" : shown
+                done.runModal()
+            }
+        }
+        do {
+            try task.run()
+        } catch {
+            switching = false
+            refresh()
+            let bad = NSAlert()
+            bad.messageText = "没能启动切换"
+            bad.informativeText = error.localizedDescription
+            bad.runModal()
         }
     }
 
@@ -905,14 +1871,46 @@ if CommandLine.arguments.contains("--render-rows") {
     let inv = loadInventory()
     let apps = inv?.apps ?? []
     let campaigns = inv?.campaigns ?? []
+    let freeModels = inv?.free_models ?? []
     let (_, head, sub, lines) = compose(snapshot: loadStatus(), running: false,
-                                        ledger: loadLedger(), campaigns: campaigns)
+                                        ledger: loadLedger(), campaigns: campaigns, apps: apps,
+                                        freeModels: freeModels)
+    let now = Date()
+    let (activeApps, deadApps) = splitApps(apps)
+    let activeModels = freeModels.filter { !modelIsEnded($0, now: now) }
+    let endedModels = freeModels.filter { modelIsEnded($0, now: now) }
+    let detailTexts = Array(lines.dropFirst()) + activeModels.map { freeModelSummary($0, now: now) }
+        + campaignLines(campaigns)
     // 和 rebuildMenu 用同一个算宽函数，渲染出来的才是菜单里真实的宽度
-    let w = menuRowWidth(detailLines: lines, apps: apps, campaigns: campaigns)
+    let w = menuRowWidth(apps: activeApps, deadCount: deadApps.count + endedModels.count,
+                         hasDetail: !detailTexts.isEmpty)
     save(HeaderRow(head: head, sub: sub, width: w), "header")
-    save(LegendRow(width: w), "legend")
-    for a in apps where a.total != nil {
-        save(AppBarRow(app: a, width: w), a.key)
+    save(SectionRow(title: "额度", legend: true, width: w), "section-quota")
+    save(SectionRow(title: "详情", width: w), "section-detail")
+    save(SectionRow(title: "操作", width: w), "section-action")
+    // 和 rebuildMenu 用同一份到期小字（menuRow），渲染出来的才是菜单里真实那一行
+    let expiryByKey = expiriesByKey(upcomingExpiries(loadLedger(), now: now))
+    for a in activeApps {
+        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now).app, width: w), a.key)
+    }
+    for a in deadApps {
+        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now).app, width: w), "dead-\(a.key)")
+    }
+    for m in endedModels {
+        save(FreeModelRow(model: m, width: w), "dead-free-\(m.name)")
+    }
+    // 合成的低额度行：验证 <20% 琥珀 / <5% 红的警示色（平时数据高企看不出来）
+    var demo = InvApp(key: "demo", name: "示例·剩12%", app: nil, unit: "分",
+                      total: 1000, remaining: 120, purchased: 0, gifted: 1000, used: 880,
+                      quota_known: true, expires: nil, note: nil)
+    save(AppBarRow(app: demo, width: w), "demo-low")
+    demo.remaining = 30; demo.used = 970; demo.name = "示例·剩3%"
+    save(AppBarRow(app: demo, width: w), "demo-critical")
+    // 菜单栏堆叠双百分比的样子（ZCode 双模型在用）
+    if let img = stackedQuotaImage(pcts: [76, 69], icon: appIcon("/Applications/ZCode.app")) {
+        let iv = NSImageView(frame: NSRect(x: 0, y: 0, width: max(img.size.width, 70), height: 22))
+        iv.image = img
+        save(iv, "menubar-stacked")
     }
     exit(0)
 }
@@ -923,8 +1921,11 @@ if CommandLine.arguments.contains("--dump") {
     let now = Date()
     let inv = loadInventory()
     let campaigns = inv?.campaigns ?? []
+    let apps = inv?.apps ?? []
+    let freeModels = inv?.free_models ?? []
     let (title, head, sub, lines) = compose(snapshot: snapshot, running: false,
-                                            ledger: loadLedger(), campaigns: campaigns)
+                                            ledger: loadLedger(), campaigns: campaigns,
+                                            apps: apps, freeModels: freeModels)
     let problem = shouldShow(snapshot, now: now)
     let reveal = revealRequested(now: now)
     let fresh = freshCampaigns(campaigns, now: now)
@@ -933,27 +1934,63 @@ if CommandLine.arguments.contains("--dump") {
     let front = NSWorkspace.shared.frontmostApplication
     var activeKey: String?
     if let id = front?.bundleIdentifier { activeKey = SUPPORTED[id]?.key }
+    let hasExpiring = apps.contains {
+        guard let days = $0.expires_days, days >= 0 else { return false }
+        return days <= 3 && ($0.remaining ?? 0) > 0
+    } || freeModels.contains {
+        guard let days = modelDaysLeft($0, now: now) else { return false }
+        return days <= 3
+    }
     var reason = problem ? "今天没领到或有失败"
         : (reveal ? "你刚唤出过，还在 1 小时里"
-                  : (fresh.isEmpty ? "今天正常，没必要占位" : "有 \(fresh.count) 条新活动"))
+                  : (fresh.isEmpty
+                     ? (hasExpiring ? "有 3 天内到期的额度或免费活动" : "今天正常，没必要占位")
+                     : "有 \(fresh.count) 条新活动"))
     if let key = activeKey { reason += "；正在用 \(key)，显示它的实时余额" }
-    let visible = menuBarVisible(snapshot: snapshot, now: now, hasCampaign: !fresh.isEmpty)
+    let visible = menuBarVisible(snapshot: snapshot, now: now, hasCampaign: !fresh.isEmpty,
+                                 hasExpiring: hasExpiring)
         || activeKey != nil
     let frontName = front?.localizedName ?? "认不到"
     print("菜单栏：\(visible ? "显示" : "隐藏")（\(reason)｜当前前台：\(frontName)）")
-    print("标题：\(title)")
+    print("标题：" + (allClaimed(snapshot, running: false, now: now) ? "（不写字，只显示实心满杯）" : title))
     print("结论：\(head)")
     if !sub.isEmpty { print("补充：\(sub)") }
     for (i, text) in lines.enumerated() { print("第\(i + 1)行：\(text)") }
+    // 悬停提示里的那几行，逐笔打出来方便核对（比例：菜单里每家那一行的 tooltip）
+    for e in upcomingExpiries(loadLedger(), now: now) {
+        print("到期明细：\(e.service) \(expiryDayFormat.string(from: e.when)) \(e.amount) 分"
+              + "（\(expiryWhenText(e.when, now: now))）")
+    }
     if let inv = inv {
         print("积分盘查（更新于 \(inv.updated_at)）：")
         for a in inv.apps {
             let when = (a.expires?.isEmpty == false) ? "  有效期: \(a.expires!)" : ""
+            let state = (a.state_text?.isEmpty == false) ? "  · \(a.state_text!)" : ""
             if let total = a.total, let remaining = a.remaining {
                 print("  \(a.name)  剩 \(fmtAmount(remaining)) / \(fmtAmount(total)) \(a.unit ?? "")"
-                      + "  [\(a.note ?? "")]\(when)")
+                      + "\(state)  [\(a.note ?? "")]\(when)")
+            } else if let s = a.state_text, !s.isEmpty {
+                print("  \(a.name)  \(s)  [\(a.note ?? "")]")
+            } else if a.quota_known == false {
+                // 没数字但接口给了结论（ZCode 名下没套餐、Qoder 提示行）：照它说，别报"读不到"
+                print("  \(a.name)  \(a.expires ?? "—")  [\(a.note ?? "")]")
             } else {
                 print("  \(a.name)  读不到  [\(a.note ?? "")]")
+            }
+        }
+        if let models = inv.free_models, !models.isEmpty {
+            print("免费模型活动：")
+            for m in models {
+                if let end = modelEndDate(m) {
+                    let when = m.end_text ?? ""
+                    if end <= now {
+                        print("  \(m.name)：已结束（\(when)）")
+                    } else {
+                        print("  \(m.name)：还剩 \(modelDaysLeft(m, now: now) ?? 0) 天（至 \(when)）")
+                    }
+                } else {
+                    print("  \(m.name)：\(m.status == "open" ? "持续免费，未公布截止" : "读不到活动页")")
+                }
             }
         }
         let cs = inv.campaigns ?? []
@@ -963,6 +2000,45 @@ if CommandLine.arguments.contains("--dump") {
         }
     } else {
         print("积分盘查：还没有数据")
+    }
+    exit(0)
+}
+
+// --dump-menu：不开界面，把「运行时真实菜单」的树形结构打出来，用来核对分组、层级、
+// 重复入口和菜单总高度。走的是 rebuildMenu() 本身，不是另写一份结构描述（避免检查用的树和真菜对不上）。
+if CommandLine.arguments.contains("--dump-menu") {
+    _ = NSApplication.shared
+    let probe = App()
+    probe.snapshot = loadStatus()
+    let inv = loadInventory()
+    let apps = inv?.apps ?? []
+    let campaigns = inv?.campaigns ?? []
+    let freeModels = inv?.free_models ?? []
+    let (_, head, sub, details) = compose(snapshot: probe.snapshot, running: false,
+                                          ledger: loadLedger(), campaigns: campaigns,
+                                          apps: apps, freeModels: freeModels)
+    probe.headText = head
+    probe.subText = sub
+    probe.detailLines = details
+    probe.status = probe.buildStatusItem()
+    probe.rebuildMenu()
+    func walk(_ m: NSMenu, _ depth: Int) {
+        for item in m.items {
+            let pad = String(repeating: "  ", count: depth)
+            if item.isSeparatorItem { print(pad + "────"); continue }
+            let label: String
+            if item.title.isEmpty, let v = item.view {
+                label = "[" + String(describing: type(of: v)) + "]"
+            } else {
+                label = item.title
+            }
+            print(pad + label + (item.hasSubmenu ? " ▸" : ""))
+            if let sub = item.submenu { walk(sub, depth + 1) }
+        }
+    }
+    if let m = probe.status?.menu {
+        walk(m, 0)
+        print("菜单项总数：\(m.items.count)")
     }
     exit(0)
 }

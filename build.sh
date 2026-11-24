@@ -50,6 +50,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${BUILD}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  <!-- 用 macOS 27 SDK 编译的 App 默认拿到磨砂半透明的「玻璃」菜单，跟系统其它灰色
+       不透明菜单不一致、文字也难读。这个开关让本 App 沿用系统原生的不透明菜单外观。 -->
+  <key>UIDesignRequiresCompatibility</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -91,19 +94,36 @@ cat > ~/Library/LaunchAgents/$AGENT.plist <<PLIST
 PLIST
 # bootout 是异步的，紧接着 bootstrap 偶尔会撞上 "Bootstrap failed: 5: Input/output error"，所以退一次不够就等一下再来
 launchctl bootout "gui/$(id -u)/$AGENT" 2>/dev/null || true
+MENUBAR_OK=0
 for delay in 0 2 4; do
   sleep "$delay"
   if launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/$AGENT.plist 2>/dev/null; then
+    MENUBAR_OK=1
     echo "已装菜单栏常驻 $AGENT"
     break
   fi
 done
 
-# 新实例可能撞上还没退干净的旧实例：单实例守卫会直接 exit 0，KeepAlive 就不再拉
-sleep 2
-if ! pgrep -f "$INSTALLED/Contents/MacOS/AgentPoints" >/dev/null; then
-  echo "（新实例撞上旧实例退出了，补拉一次）"
-  launchctl kickstart "gui/$(id -u)/$AGENT" 2>/dev/null || true
+if [ "$MENUBAR_OK" = 1 ]; then
+  # 新实例可能撞上还没退干净的旧实例：单实例守卫会直接 exit 0，KeepAlive 就不再拉
+  sleep 2
+  if ! pgrep -f "$INSTALLED/Contents/MacOS/AgentPoints" >/dev/null; then
+    echo "（新实例撞上旧实例退出了，补拉一次）"
+    launchctl kickstart "gui/$(id -u)/$AGENT" 2>/dev/null || true
+  fi
+else
+  # 有些执行会话（例如 AI 助手起的终端）没有往 gui 域注册服务的权限：
+  # 连一个跑 /usr/bin/true 的全新探针 plist 都会报 Bootstrap failed: 5，
+  # 这不是 plist 写错，也不是签名问题。plist 仍在，下次登录 launchd 会自己加载。
+  # 本轮先把 App 直接拉起来，别让菜单栏空着，也别静默假装装上了。
+  echo "注意：菜单栏常驻没装上（当前会话 launchd 拒绝注册新服务，Bootstrap failed: 5）"
+  echo "  plist 已写入 ~/Library/LaunchAgents/$AGENT.plist，下次登录会自动生效"
+  echo "  想立刻恢复，在自己的终端执行：launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$AGENT.plist"
+  # 旧实例还在跑时 open -a 只会把它唤到前台，不会换成新二进制：先停再拉
+  pkill -f "$INSTALLED/Contents/MacOS/AgentPoints" 2>/dev/null || true
+  sleep 1
+  open -a "$INSTALLED" 2>/dev/null || true
+  echo "  已直接启动 ${INSTALLED}（本次不走 KeepAlive，从菜单点退出后要等下次登录才回来）"
 fi
 
 echo "已生成 ${APP}（版本 ${VERSION}，build ${BUILD}）"

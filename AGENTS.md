@@ -1,13 +1,14 @@
-# AGENTS.md —— AI 接手须知（续杯-开源版）
+# AGENTS.md —— AI 接手须知（续杯）
 
-这是 自动领积分 项目的开源导出版；先读 [AI交接手册.md](./AI交接手册.md)。
-生产运行、账号、领积分逻辑以 自动领积分 项目的手册为准，本仓库只维护导出代码与安装脚本。
+这是「续杯」**唯一的仓库**（2026-11-24 起生产用的那份和开源发放的那份已合并，不再有第二个项目/导出副本）。
+先读 [AI交接手册.md](./AI交接手册.md)，机制细节在 [docs/工作原理.md](./docs/工作原理.md)。
 
 ## 启动与验证
 
 - 冒烟：`bash tools/冒烟检查.sh`（只查本仓库，不碰 /Applications / launchd）
-- 构建：`./build.sh`（组 App，不安装）
-- 安装：`./install.sh`（会写 LaunchAgent 并装 /Applications，需 Eric 单独确认；冒烟不跑它）
+- 构建：`./build.sh`（编译 → 签名 → 同步 /Applications → 重载菜单栏常驻）
+- 安装：`./install.sh`（建 venv、写两个 LaunchAgent、打包，需 Eric 单独确认；冒烟不跑它）
+- 看运行态：`build/续杯.app/Contents/MacOS/AgentPoints --dump` / `--dump-menu`（借用生产数据只读）
 - 版本：以 `git tag` 为准
 
 <!-- 硬规矩 起（自动生成，别手改这一段） -->

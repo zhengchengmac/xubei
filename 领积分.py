@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""每天自动领取 AI 编程工具的免费积分：Qoder 系 + Trae CN + MiniMax Code。
+"""每天自动领取 AI 编程工具的免费积分：Qoder 系 + Trae CN + MiniMax Code + CodeBuddy。
 
 Qoder 不打开桌面端也能领：让常驻程序 QoderWake CN 的本机服务代领。
 Trae 读本地登录态换 token 直连接口。
 MiniMax Code 读本地 OAuth 凭据；token 快过期时续期，先写回再领。
+CodeBuddy 读 CodeBuddyExtension 的明文登录文件直连签到接口（积分与 WorkBuddy 同一套）。
 凭证只在内存中使用，绝不打印、绝不进 git。
 """
 import base64
 import fcntl
 import hashlib
+import gzip
 import html as html_lib
 import json
 import os
+import plistlib
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -69,6 +73,10 @@ PROXIED = urllib.request.build_opener()   # 走系统代理（macOS 会从网络
 QODER_DONE = {"CLAIMED", "ACHIEVEMENT_NOT_COMPLETED", "EXPIRED", "NOT_ELIGIBLE",
               "UNAVAILABLE", "INELIGIBLE", "ENDED", "FINISHED"}
 
+# 余额还剩、但实际跑不了任务的家：菜单折进「已失效 / 读不到」并写明原因。
+# 2026-11-24 使用者确认 Kimi「开始任务后不运行」；Kimi 恢复后把这一行删掉即可。
+UNUSABLE = {"kimi": "用不了"}
+
 
 def _cn_date(text):
     """2026-11-15T… 或 10-26 09:00 → 11月15日 / 10月26日 09:00。"""
@@ -81,6 +89,23 @@ def _cn_date(text):
     return out
 
 
+def _days_until(text):
+    """把日期/时间字符串换成"还有几天"，解析不了就返回 None。"""
+    if not text:
+        return None
+    s = str(text).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (dt - datetime.now(timezone.utc)).total_seconds() / 86400
+        except ValueError:
+            continue
+    return None
+
+
 def log(msg):
     if QUIET:
         return
@@ -90,10 +115,55 @@ def log(msg):
         f.write(line + "\n")
 
 
+# 各家掉登录时该打开哪个软件重登（报错只许说人话 + 怎么办，不许把 HTTP 原文塞进菜单）
+RELOGIN_APP = {"Qoder": "QoderWake CN", "Trae": "Trae CN",
+               "MiniMax": "MiniMax Code", "CodeBuddy": "CodeBuddy"}
+
+
+def human_error(e, family):
+    """把异常翻成一句人话：出了什么事 + 你该做什么。菜单/结论行只出现这种句子。"""
+    s = str(e)
+    code = getattr(e, "code", None)
+    if code is None:
+        m = re.search(r"HTTP (?:Error )?(\d{3})", s)
+        code = int(m.group(1)) if m else None
+    if code in (401, 403) or "Unauthorized" in s or "invalid_grant" in s:
+        app = RELOGIN_APP.get(family, family)
+        lead = f"{family} 自动领" if app != family else family
+        return f"{lead} 掉登录了：打开 {app} 重新登录一次，之后自动恢复"
+    if isinstance(e, (urllib.error.URLError, TimeoutError, socket.timeout)) or \
+            any(k in s for k in ("timed out", "timeout", "Connection", "连不上", "网络错误")):
+        return "网络没连上：不用管，下一轮会自动重试"
+    if "不是 JSON" in s or "JSONDecode" in s or "Expecting value" in s:
+        return "接口回了看不懂的内容：不用管，下一轮会自动重试"
+    # 没匹配上任何已知故障：我们自己抛的 RuntimeError 本来就是中文人话，原样用；
+    # 英文 / errno / 技术串一律翻成人话，绝不把 [Errno 1] 这种原文塞进菜单（手册第六节）。
+    if not any("\u4e00" <= ch <= "\u9fff" for ch in s):
+        return "出了点问题：不用管，下一轮会自动重试（明细看领积分.log）"
+    return s[:90]
+
+
+def short_state(msg):
+    """菜单里那一列只放 4~6 个字的短原因；详细原因在 note/日志里。"""
+    if "掉登录" in msg:
+        return "掉登录"
+    if "网络" in msg or "连不上" in msg:
+        return "网络"
+    return ""
+
+
 def _write_atomic(path, text):
     """先写临时文件再替换：定时任务和手动运行可能同时写，别让菜单栏读到半截 JSON。"""
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _write_bytes_atomic(path, data):
+    """二进制版原子写（登录文件是密文，不能按文本写）。"""
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
@@ -106,14 +176,54 @@ def _num_or_none(value):
         return None
 
 
+FAILED_READS = set()   # 本轮哪些盘查只写到「读不到」；main() 末尾对纯只读的家重试一次
+
+
 def inventory_add(key, name, app, unit="", total=None, remaining=None,
                   purchased=None, gifted=None, used=None, claimed=None,
-                  quota_known=True, expires="", note=""):
-    INVENTORY.append({"key": key, "name": name, "app": app, "unit": unit,
-                      "total": _num_or_none(total), "remaining": _num_or_none(remaining),
-                      "purchased": _num_or_none(purchased), "gifted": _num_or_none(gifted),
-                      "used": _num_or_none(used), "claimed": _num_or_none(claimed),
-                      "quota_known": quota_known, "expires": expires, "note": note})
+                  quota_known=True, expires="", expires_days=None, note="",
+                  stale=False, uid8="", switchable=None,
+                  purchased_remaining=None, gifted_remaining=None, basis=None,
+                  state_text=""):
+    row = {"key": key, "name": name, "app": app, "unit": unit,
+           "total": _num_or_none(total), "remaining": _num_or_none(remaining),
+           "purchased": _num_or_none(purchased), "gifted": _num_or_none(gifted),
+           "used": _num_or_none(used), "claimed": _num_or_none(claimed),
+           "quota_known": quota_known, "expires": expires,
+           "expires_days": _num_or_none(expires_days), "note": note}
+    if stale:
+        row["stale"] = True
+    if state_text:
+        row["state_text"] = state_text     # 菜单直接显示「掉登录/没接口/没接 Go」这种短原因
+    if key in UNUSABLE:
+        # 余额还有但实际用不了：App 认 usable=false，折进失效区并显示短原因
+        row["usable"] = False
+        row["state_text"] = row.get("state_text") or UNUSABLE[key]
+    # 记下本轮只读盘查失败的 key，让 main() 末尾有机会重试一次；成功写回时清掉
+    if note.startswith("读不到") or note.startswith("余额读不到"):
+        FAILED_READS.add(key)
+    else:
+        FAILED_READS.discard(key)
+    if uid8:
+        row["uid8"] = uid8                 # 菜单栏「切换 Qoder 登录账号」靠它认目标
+    if switchable is not None:
+        row["switchable"] = switchable     # 有没有登录快照（没快照就切不过去）
+    # 两个池子各自的剩余：进度条要分别画蓝（买的）和绿（送的），不能靠 total 反推
+    if purchased_remaining is not None:
+        row["purchased_remaining"] = _num_or_none(purchased_remaining)
+    if gifted_remaining is not None:
+        row["gifted_remaining"] = _num_or_none(gifted_remaining)
+    # 百分比/进度条的分母：有套餐时 = 套餐总量 + 加油包「还剩的」，
+    # 用光的加油包不再计入（否则刚买完套餐会显示只剩三成，2026-11-13 使用者提的）
+    if basis is not None:
+        row["basis"] = _num_or_none(basis)
+    # 同一个 key 只留一行：Trae / MiniMax 领完会重读一次余额，
+    # 追加会变成菜单里两行重复（2026-10-29 修）；ZCode 双桶用的是不同 key。
+    for i, old in enumerate(INVENTORY):
+        if old.get("key") == key:
+            INVENTORY[i] = row
+            return
+    INVENTORY.append(row)
 
 
 def http(url, method="GET", headers=None, body=None, timeout=25):
@@ -133,6 +243,12 @@ def http(url, method="GET", headers=None, body=None, timeout=25):
 # ---------------------------------------------------------------- Qoder 系
 WAKE_DIR = HOME / ".qoderwake-cn"
 WAKE_DEFAULT_PORT = 19830
+QODER_LOG_DIR = HOME / "Library" / "Application Support" / "com.qodercn.app.stable" / "logs"
+QODER_AUTH_DAT = HOME / "Library" / "Application Support" / "com.qodercn.app.stable" / "auth.v1.dat"
+QODER_KEYCHAIN = "Qoder CN App Safe Storage"
+QODER_OPENAPI = "https://openapi.qoder.com.cn"
+QODER_STORE = BASE_DIR / ".qoder-accounts.json"
+QODER_WAKE_UID = BASE_DIR / ".qoder-wake-uid"   # Wake 通道当前是哪个账号（它掉线时直连要替它记台账）
 
 
 def wake_port():
@@ -211,7 +327,7 @@ def ensure_wake():
     if port_open(port):
         return port, False
     if not WAKE_BIN.exists():
-        raise RuntimeError("没找到 ~/.qoderwake-cn/qoderwake-cn，无法代领 Qoder 积分")
+        raise RuntimeError("本机没装 QoderWake，不影响直连账号领取")
     proc = subprocess.Popen([str(WAKE_BIN), "__daemon", "--host", "127.0.0.1", "--port", str(port)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
@@ -230,45 +346,461 @@ def wake_cookie(port):
     token_file = WAKE_DIR / ".auth" / "token"
     if not token_file.exists():
         raise RuntimeError("缺少 ~/.qoderwake-cn/.auth/token，请先打开 QoderWake CN 并登录")
-    _, hdrs, _ = http(
-        f"http://127.0.0.1:{port}/api/frontend-auth/session/bootstrap",
-        method="POST", body={},
-        headers={"Authorization": f"Bearer {token_file.read_text().strip()}",
-                 "X-QoderWake-Frontend-Session-Client": "cli",
-                 "Content-Type": "application/json"})
+    try:
+        _, hdrs, _ = http(
+            f"http://127.0.0.1:{port}/api/frontend-auth/session/bootstrap",
+            method="POST", body={},
+            headers={"Authorization": f"Bearer {token_file.read_text().strip()}",
+                     "X-QoderWake-Frontend-Session-Client": "cli",
+                     "Content-Type": "application/json"})
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("QoderWake 掉登录了：打开 QoderWake CN 重新登录一次，之后自动恢复") from e
+        raise RuntimeError(f"QoderWake 会话接口 HTTP {e.code}：下一轮会自动重试") from e
     cookie = hdrs.get("set-cookie", "").split(";")[0]
     if not cookie:
-        raise RuntimeError("QoderWake 拒绝签发本机会话（多半是它自己掉登录了）")
+        raise RuntimeError("Qoder 自动领掉登录了：打开 QoderWake CN 重新登录一次，之后自动恢复")
     return cookie
 
 
+def _wake_retry(fn, label, tries=3):
+    """QoderWake 偶发 502/504（上游网关抖动，2026-10-24 起出现过）：
+    当场退避重试，别把"当天领到"押到 4 小时后的下一轮。5xx 和连不上都重试，最多 3 次。"""
+    for i in range(tries):
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or i == tries - 1:
+                if e.code in (401, 403):
+                    raise RuntimeError("QoderWake 掉登录了：打开 QoderWake CN 重新登录一次，之后自动恢复") from e
+                raise RuntimeError(f"QoderWake 接口拒绝（HTTP {e.code}）：{e.read().decode('utf-8', 'ignore')[:80]}") from e
+            wait = 2 * (i + 1)
+            log(f"{label} HTTP {e.code}，{wait} 秒后重试（第 {i + 1}/{tries - 1} 次）")
+            time.sleep(wait)
+        except (urllib.error.URLError, TimeoutError) as e:
+            if i == tries - 1:
+                raise RuntimeError(f"{label} 连不上（{e}）") from e
+            wait = 2 * (i + 1)
+            log(f"{label} 连不上（{e}），{wait} 秒后重试")
+            time.sleep(wait)
+
+
 def wake_get(port, cookie, path):
-    code, _, body = http(f"http://127.0.0.1:{port}{path}", headers={"Cookie": cookie})
-    if code != 200:
-        raise RuntimeError(f"{path} 返回 HTTP {code}: {str(body)[:160]}")
-    if isinstance(body, dict) and not body.get("success", True):
-        raise RuntimeError(f"{path} 失败: {str(body)[:160]}")
-    return body.get("data", body) if isinstance(body, dict) else body
+    def once():
+        code, _, body = http(f"http://127.0.0.1:{port}{path}", headers={"Cookie": cookie})
+        if code != 200:
+            raise RuntimeError(f"{path} 返回 HTTP {code}: {str(body)[:160]}")
+        if isinstance(body, dict) and not body.get("success", True):
+            raise RuntimeError(f"{path} 失败: {str(body)[:160]}")
+        return body.get("data", body) if isinstance(body, dict) else body
+    return _wake_retry(once, f"Wake GET {path}")
 
 
 def wake_post(port, cookie, path):
-    code, _, body = http(f"http://127.0.0.1:{port}{path}", method="POST",
-                         body={}, headers={"Cookie": cookie, "Content-Type": "application/json"})
-    return code, body if isinstance(body, dict) else {"raw": str(body)[:200]}
+    def once():
+        code, _, body = http(f"http://127.0.0.1:{port}{path}", method="POST",
+                             body={}, headers={"Cookie": cookie, "Content-Type": "application/json"})
+        return code, body if isinstance(body, dict) else {"raw": str(body)[:200]}
+    code, body = _wake_retry(once, f"Wake POST {path}")
+    # 502 重试完还是失败：返回给调用方按"领取未成功"记，不炸整家
+    return code, body
+
+
+def _balance_line(service, credits=None, **extra):
+    """台账的每日余额快照行。at 是当天时刻（HH:MM）：前台高频刷新也要写快照时，
+    靠它做间隔节流，别把台账刷爆。"""
+    line = {"type": "balance", "service": service,
+            "date": f"{datetime.now():%Y-%m-%d}", "at": f"{datetime.now():%H:%M}"}
+    if credits is not None:
+        line["credits"] = credits
+    line.update(extra)
+    return line
 
 
 def qoder_inventory(usage):
     q = usage.get("qoderUsage") or {}
     add, plan = q.get("addOnQuota") or {}, q.get("userQuota") or {}
+    wake_id = q.get("userId") or usage.get("userId") or ""
+
+    def add_desktop_row():
+        try:
+            inventory_qoder_accounts(wake_id)
+        except Exception as e:
+            log(f"[Qoder] 导入账号读数跳过: {e}")
+
     if not add:
         inventory_add("qoder", "Qoder", "/Applications/Qoder CN.app",
                       note="余额读不到（接口没给加油包）")
+        add_desktop_row()
         return
-    total, paid = add.get("total") or 0, plan.get("total") or 0
-    inventory_add("qoder", "Qoder", "/Applications/Qoder CN.app",
-                  unit="分", total=total, remaining=add.get("remaining"),
-                  purchased=paid, gifted=max(total - paid, 0), used=add.get("used"),
-                  note=f"套餐额度 {paid} · 加油包 {add.get('remaining')}/{total}")
+    # 余额要把「套餐（买的）」和「加油包（领的）」加在一起：Qoder 自己也是这么算的
+    # （totalUsagePercentage = (套餐用量 + 加油包用量) / (套餐总量 + 加油包总量)）
+    add_total = add.get("total") or 0
+    plan_total = plan.get("total") or 0
+    total = add_total + plan_total
+    remain = (add.get("remaining") or 0) + (plan.get("remaining") or 0)
+    used = (add.get("used") or 0) + (plan.get("used") or 0)
+    if wake_id:
+        try:
+            QODER_WAKE_UID.write_text(wake_id, encoding="utf-8")
+        except OSError:
+            pass
+    wake_row = next((a for a in qoder_accounts_load() if a.get("uid") == wake_id), None)
+    tail = (_qoder_phone_tail(wake_row) if wake_row else "")
+    inventory_add("qoder", f"Qoder（自动领{' ' + tail if tail else ''}）", "/Applications/Qoder CN.app",
+                  unit="分", uid8=wake_id[:8], switchable=bool((wake_row or {}).get("snapshot")),
+                  total=total, remaining=remain,
+                  purchased=plan_total, gifted=add_total, used=used,
+                  purchased_remaining=plan.get("remaining") or 0,
+                  gifted_remaining=add.get("remaining") or 0,
+                  basis=(plan_total + (add.get("remaining") or 0)) if plan_total > 0 else add_total,
+                  note=f"套餐 {plan.get('remaining') or 0}/{plan_total} · 加油包 {add.get('remaining') or 0}/{add_total}")
+    add_desktop_row()
+    # 台账快照记「套餐+加油包」的合计（旧的只有加油包）。combined 标记让 App 只跟同口径的历史比，
+    # 否则买套餐那天会被当成"用掉变少"，日均和够用天数全错
+    merged = {"total": total, "used": used, "remaining": remain,
+              "percentage": add.get("percentage"), "unit": add.get("unit")}
+    who = {"account": wake_id[:8]} if wake_id else {}
+    if tail:
+        who["account_name"] = tail
+    LEDGER_LINES.append(_balance_line("Qoder", add_on=merged, plan=plan, combined=True, **who))
+
+
+def _when_text(ts):
+    if ts is None:
+        return "时间未知"
+    local, today = ts.astimezone(), datetime.now().astimezone().date()
+    return (f"今天 {local:%H:%M}" if local.date() == today
+            else f"{local.month}月{local.day}日 {local:%H:%M}")
+
+
+def qoder_desktop_account():
+    """桌面端最近一次在用的账号 id 和那行的时间。只读日志，不碰钥匙串。
+    余额改走接口（qoder_direct_usage），这里只回答"现在切到哪个账号了"。"""
+    if not QODER_LOG_DIR.exists():
+        return None
+    try:
+        files = sorted((p for p in QODER_LOG_DIR.glob("*/main.log")),
+                       key=lambda p: p.stat().st_mtime, reverse=True)[:3]
+    except OSError:
+        return None
+    for f in files:
+        try:
+            if f.stat().st_size > 12_000_000:
+                continue
+            lines = f.read_text(errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            a = re.search(r'"accountId":"([^"]+)"', line)
+            if not a:
+                continue
+            t = re.match(r"\[([^\]]+)\]", line)
+            ts = None
+            try:
+                ts = datetime.fromisoformat(t.group(1).replace("Z", "+00:00")) if t else None
+                if ts is not None and ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+            except ValueError:
+                ts = None
+            return {"uid": a.group(1), "at": _when_text(ts)}
+    return None
+
+
+def qoder_desktop_credential():
+    """解桌面端登录文件 auth.v1.dat：Electron safeStorage（v10 + AES-128-CBC），
+    密钥 = PBKDF2(钥匙串 "Qoder CN App Safe Storage", 'saltysalt', 1003, 16)。
+    读钥匙串会弹系统授权窗，所以只在显式导入时调用，定时任务里不碰。"""
+    if not QODER_AUTH_DAT.exists():
+        raise RuntimeError("没找到 Qoder 桌面端的登录文件 auth.v1.dat，打开一次 Qoder 登录")
+    p = subprocess.run(["security", "find-generic-password", "-w", "-s", QODER_KEYCHAIN],
+                       capture_output=True, text=True, timeout=180)
+    if p.returncode:
+        raise RuntimeError("读不到钥匙串里的 Qoder 口令（授权被拒？再导入一次并点「始终允许」）")
+    key = hashlib.pbkdf2_hmac("sha1", p.stdout.strip().encode(), b"saltysalt", 1003, 16)
+    raw = QODER_AUTH_DAT.read_bytes()
+    if raw[:3] != b"v10":
+        raise RuntimeError(f"登录文件前缀不是 v10（{raw[:3]!r}），加密格式变了")
+    d = json.loads(unpad(AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(raw[3:]), 16).decode("utf-8"))
+    user = d.get("user") or {}
+    if not (d.get("token") and user.get("id")):
+        raise RuntimeError("登录文件里没有 token 或用户 ID")
+    phone = str(user.get("phone") or "")
+    return {"uid": user["id"], "name": user.get("name") or "", "token": d["token"],
+            "refreshToken": d.get("refreshToken") or "", "expiresAt": d.get("expiresAt") or "",
+            # 只存后四位：菜单要靠它分清是哪个手机号登的，全号不进这份文件
+            "phoneTail": phone[-4:] if len(phone) >= 4 else "",
+            # 切换账号要写回的就是这几个字节：存原始密文（没解开的原文），不额外多一份明文
+            "snapshot": base64.b64encode(raw).decode("ascii"),
+            "snapshotAt": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
+
+
+def qoder_accounts_load():
+    try:
+        rows = json.loads(QODER_STORE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def import_qoder_desktop():
+    """把桌面端当前登录的账号存进本地账号表（0600）。切到另一个账号后再跑一次，两家就都在表里。"""
+    c = qoder_desktop_credential()
+    rows = [r for r in qoder_accounts_load() if r.get("uid") != c["uid"]]
+    rows.append(c)
+    _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
+    QODER_STORE.chmod(0o600)
+    return c
+
+
+def qoder_api_headers(token):
+    return {"Authorization": f"Bearer {token}", "User-Agent": "Qoder", "Accept": "application/json",
+            "Cosy-ClientType": "10", "Cosy-Version": "0.3.3", "Cosy-MachineOS": "macos"}
+
+
+def qoder_direct_get(token, path):
+    try:
+        _, _, resp = http(f"{QODER_OPENAPI}{path}", headers=qoder_api_headers(token))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("凭据已失效，重新导入一次（切到该账号登录再跑导入）") from e
+        raise RuntimeError(f"HTTP {e.code}") from e
+    except Exception as e:
+        raise RuntimeError(f"网络错误({e})") from e
+    if not isinstance(resp, dict):
+        raise RuntimeError("返回不是 JSON")
+    return resp
+
+
+def qoder_direct_usage(token):
+    """GET openapi /api/v2/quota/usage：账号的实时额度，接口原样返回。"""
+    return qoder_direct_get(token, "/api/v2/quota/usage")
+
+
+QODER_APP_NAME = "Qoder CN"
+QODER_APP_BIN = "/Applications/Qoder CN.app/Contents/MacOS/"
+
+
+def qoder_running():
+    out = subprocess.run(["pgrep", "-f", QODER_APP_BIN], capture_output=True, text=True)
+    return bool(out.stdout.strip())
+
+
+def quit_qoder(timeout=25):
+    """让 Qoder 自己退出（它会在这一步把内存里的登录写回文件，所以必须等它退完再写快照）。"""
+    subprocess.run(["osascript", "-e", f'tell application "{QODER_APP_NAME}" to quit'],
+                   capture_output=True, text=True, timeout=20)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not qoder_running():
+            return True
+        time.sleep(0.5)
+    return not qoder_running()
+
+
+def switch_qoder_account(uid_prefix, close_client=False):
+    """把 Qoder 桌面端的登录换成账号表里那个：写回导入时存的原始密文快照。
+    写之前备份现文件；Qoder 在跑就先让它退干净，否则它退出时会把旧登录覆盖回来。"""
+    acct = next((r for r in qoder_accounts_load()
+                 if str(r.get("uid", "")).startswith(uid_prefix)), None)
+    if not acct:
+        raise RuntimeError(f"账号表里没有 uid 以 {uid_prefix} 开头的账号")
+    snap = acct.get("snapshot")
+    if not snap:
+        raise RuntimeError("这个账号没有登录快照：登进它再双击一次导入，就能切换了")
+    if not QODER_AUTH_DAT.exists():
+        raise RuntimeError("没找到 Qoder 的登录文件，先打开一次 Qoder 登录")
+    data = base64.b64decode(snap)
+    if data == QODER_AUTH_DAT.read_bytes():
+        return {"switched": False, "already": True, "name": acct.get("name") or acct["uid"][:8]}
+    if qoder_running():
+        if not close_client:
+            raise RuntimeError("Qoder 正在运行——它退出时会把旧登录写回去，必须先退出再切（选「退出并切换」我来退它）")
+        if not quit_qoder():
+            raise RuntimeError("Qoder 没能正常退出，为安全起见没有改写登录文件")
+    bak = QODER_AUTH_DAT.with_name(f"{QODER_AUTH_DAT.name}.切换前-{datetime.now():%Y%m%d-%H%M%S}.bak")
+    bak.write_bytes(QODER_AUTH_DAT.read_bytes())
+    os.chmod(bak, 0o600)
+    _write_bytes_atomic(QODER_AUTH_DAT, data)
+    log(f"[Qoder] 登录已切换到 {acct.get('name') or acct['uid'][:8]}（原文件备份在 {bak.name}）")
+    return {"switched": True, "name": acct.get("name") or acct["uid"][:8],
+            "backup": bak.name, "snapshotAt": acct.get("snapshotAt")}
+
+
+def qoder_accounts_for_switch():
+    """给菜单用：账号表里能切的目标（只报 uid 前 8 位、显示名和有没有快照，不外传令牌）。"""
+    return [{"uid8": str(r.get("uid", ""))[:8],
+             "label": _qoder_label(r),
+             "hasSnapshot": bool(r.get("snapshot")),
+             "snapshotAt": r.get("snapshotAt") or ""}
+            for r in qoder_accounts_load()]
+
+
+def qoder_direct_claim(token, cid):
+    """POST 领取某个活动。4xx 也解析 body（今天已领就是 4xx + 状态），别当网络错误炸掉。"""
+    try:
+        code, _, resp = http(f"{QODER_OPENAPI}/sash/api/v1/me/campaigns/{cid}/claim", method="POST",
+                             body={}, headers=qoder_api_headers(token))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        if e.code in (401, 403):
+            raise RuntimeError("凭据已失效，重新导入一次") from e
+        try:
+            resp = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f"HTTP {e.code}") from e
+        code = e.code
+    if not isinstance(resp, dict):
+        raise RuntimeError("领取返回不是 JSON")
+    return code, resp
+
+
+def collect_qoder_accounts(wake_uid):
+    """导入的桌面端账号各自领一遍当天的活动积分（只领 CLAIMABLE 那几条）。
+    和「自动领」同一个账号的跳过——那条走 QoderWake，本轮已经领过了。"""
+    lines = []
+    for a in qoder_accounts_load():
+        uid = a.get("uid") or ""
+        if not uid or uid == wake_uid:
+            continue
+        label = _qoder_label(a)
+        try:
+            camps = qoder_direct_get(a["token"], "/sash/api/v1/me/campaigns?clientType=10")
+        except RuntimeError as e:
+            lines.append(f"{label} {e}")
+            continue
+        items = camps.get("campaigns") or []
+        todo = [c for c in items if c.get("actionType") == "CLAIM_BENEFIT"
+                and str(c.get("claimStatus") or "").upper() == "CLAIMABLE" and c.get("campaignId")]
+        if not todo:
+            lines.append(f"{label} {'今日已领' if any(c.get('actionType') == 'CLAIM_BENEFIT' for c in items) else '今天没有可领的活动'}")
+            continue
+        got, failed = 0, []
+        for c in todo:
+            benefit = c.get("benefit") or {}
+            kind, amount = benefit.get("kind"), benefit.get("amount") or 0
+            try:
+                code, resp = qoder_direct_claim(a["token"], c["campaignId"])
+            except RuntimeError as e:
+                failed.append(f"{kind} 领取没发出去（{e}）")
+                continue
+            d = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+            status = str(d.get("status") or "").upper()
+            log(f"[Qoder] 导入账号 {label} 领取 {c.get('campaignKey')} → HTTP {code} {str(resp)[:150]}")
+            # 这个接口的成功写法没实测到过（本机没有可领的第二账号）：按 CreditDaddy 的口径
+            # 「2xx 且没说失败」算成功，金额从 data.benefit / benefit / 活动列表三处依次找
+            amount = ((d.get("benefit") or {}).get("amount")
+                      or (resp.get("benefit") or {}).get("amount") or amount)
+            ok = (200 <= code < 300 and resp.get("success") is not False
+                  and status not in ("FAILED", "REJECTED"))
+            if ok:
+                got += amount or 0
+                LEDGER_LINES.append({"type": "grant", "service": "Qoder",
+                                     "grant_id": d.get("grantId") or f"openapi-{uid[:8]}-{c['campaignId']}",
+                                     "amount": amount,
+                                     "claimed_at": d.get("claimedAt") or f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                                     "expires_at": d.get("expiresAt") or (d.get("benefit") or {}).get("expiresAt"),
+                                     "account": uid[:8],
+                                     "account_name": a.get("phoneTail") or _qoder_phone_tail(a) or uid[:8]})
+            else:
+                failed.append(f"{kind} 领取被拒（{str(resp.get('msg') or resp)[:80]}）")
+        if got:
+            lines.append(f"{label} 领到 {got} 分")
+        lines.extend(failed)
+    return lines
+
+
+def _qoder_phone_tail(acct):
+    """手机后四位：导入时从登录文件带出来；老记录没存过就查一次 userinfo 并回写账号表（只查一次）。"""
+    if acct.get("phoneTail"):
+        return acct["phoneTail"]
+    try:
+        u = qoder_direct_get(acct["token"], "/api/v1/userinfo")
+    except RuntimeError:
+        return ""
+    tail = str(u.get("security_mobile") or "")[-4:]
+    if len(tail) == 4:
+        acct["phoneTail"] = tail
+        rows = [dict(r, phoneTail=tail) if r.get("uid") == acct.get("uid") else r
+                for r in qoder_accounts_load()]
+        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
+        QODER_STORE.chmod(0o600)
+    return tail
+
+
+def _qoder_name_of(uid):
+    """uid → 账号短名（手机后四位优先），台账分账号显示用。"""
+    row = next((a for a in qoder_accounts_load() if a.get("uid") == uid), None)
+    if not row:
+        return (uid or "")[:8]
+    return row.get("phoneTail") or (row.get("name") or "")[:12] or uid[:8]
+
+
+def _qoder_label(acct):
+    """行名要短又要分得清：邮箱账号只留 @ 前面那段，没名字用 uid 前 8 位，后面跟上手机后四位。"""
+    name = (acct.get("name") or "").strip()
+    if "@" in name:
+        name = name.split("@")[0]
+    tail = acct.get("phoneTail") or ""
+    return f"Qoder（{name or str(acct.get('uid', ''))[:8]}{' ' + tail if tail else ''}）"
+
+
+def _wake_uid():
+    try:
+        return QODER_WAKE_UID.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def inventory_qoder_accounts(wake_id=""):
+    """导入过的桌面端账号各一行，额度直连接口实时读（不再用日志里的上次读数）。
+    桌面端就在「自动领」那个账号上时不出第二行；在另一个账号但还没导入，才占一行告诉你怎么导。"""
+    active = qoder_desktop_account()
+    rows = [a for a in qoder_accounts_load() if a.get("uid") and a["uid"] != wake_id]
+    if not rows:
+        if active and wake_id and active["uid"] != wake_id:
+            inventory_add("qoder-hint", "Qoder（桌面端）", "/Applications/Qoder CN.app",
+                          quota_known=False, expires=f"桌面端在用 {active['at']}",
+                          note="这个账号还没导入：登着它的时候双击项目里的「导入桌面端Qoder账号.command」，之后就能实时看余额")
+        return
+    for a in rows:
+        uid8 = a["uid"][:8]
+        a["phoneTail"] = _qoder_phone_tail(a)   # 老记录没存过后四位时查一次并回写，之后不再查
+        key, name = f"qoder-{uid8}", _qoder_label(a)
+        try:
+            u = qoder_direct_usage(a["token"])
+        except RuntimeError as e:
+            inventory_add(key, name, "/Applications/Qoder CN.app",
+                          uid8=uid8, switchable=bool(a.get("snapshot")), note=f"读不到（{e}）")
+            continue
+        add, plan = u.get("addOnQuota") or {}, u.get("userQuota") or {}
+        if not add:
+            inventory_add(key, name, "/Applications/Qoder CN.app", quota_known=False,
+                          uid8=uid8, switchable=bool(a.get("snapshot")),
+                          note="接口没给加油包额度")
+            continue
+        add_total, plan_total = add.get("total") or 0, plan.get("total") or 0
+        total, remain = add_total + plan_total, (add.get("remaining") or 0) + (plan.get("remaining") or 0)
+        used = (add.get("used") or 0) + (plan.get("used") or 0)
+        cred = _cn_date((a.get("expiresAt") or "")[:10]) if a.get("expiresAt") else ""
+        if a["uid"] == _wake_uid():
+            merged = {"total": total, "used": used, "remaining": remain,
+                      "percentage": add.get("percentage"), "unit": add.get("unit")}
+            who = {"account": a["uid"][:8]}
+            if a.get("phoneTail"):
+                who["account_name"] = a["phoneTail"]
+            LEDGER_LINES.append(_balance_line("Qoder", add_on=merged, plan=plan, combined=True, **who))
+        inventory_add(key, name, "/Applications/Qoder CN.app", unit="分",
+                      uid8=uid8, switchable=bool(a.get("snapshot")),
+                      total=total, remaining=remain,
+                      purchased=plan_total, gifted=add_total, used=used,
+                      purchased_remaining=plan.get("remaining") or 0,
+                      gifted_remaining=add.get("remaining") or 0,
+                      basis=(plan_total + (add.get("remaining") or 0)) if plan_total > 0 else add_total,
+                      expires=("桌面端在用" if active and active["uid"] == a["uid"] else "桌面端当前不在这个账号")
+                              + (f" · 凭据到 {cred}" if cred else ""),
+                      note=f"导入账号（直连接口，实时）· 套餐 {plan.get('remaining') or 0}/{plan_total}"
+                           f" · 加油包 {add.get('remaining') or 0}/{add_total}")
 
 
 def inventory_qoder():
@@ -283,15 +815,31 @@ def inventory_qoder():
                 quit_wake()
         qoder_inventory(usage)
     except Exception as e:
-        inventory_add("qoder", "Qoder", "/Applications/Qoder CN.app", note=f"余额读不到（{e}）")
+        # 不给数字：旧余额抄回来会让人以为"买了积分没到账"（2026-11-13 就是这么被误会的）
+        if WAKE_BIN.exists():   # 没装 Wake 就不留这张占位行（2026-11-13 使用者问「没装还能不能领」，答案是能）
+            msg = human_error(e, "Qoder")
+            inventory_add("qoder", "Qoder（自动领通道）", "/Applications/Qoder CN.app",
+                          quota_known=False, note=f"余额读不到（{msg}）",
+                          state_text=short_state(msg))
+        # QoderWake 起不来也要把导入账号的实时额度刷出来（那条链路不依赖 Wake）
+        try:
+            inventory_qoder_accounts()
+        except Exception as e2:
+            log(f"[Qoder] 导入账号读数跳过: {e2}")
 
 
 def collect_qoder(port, cookie):
     """领 Qoder 活动积分，返回这一家的结果条目 {name, state, detail}。"""
-    fresh, replay, notes = [], [], []
+    fresh, replay, notes, extra = [], [], [], []
 
     def claim(cid, key, source):
-        code, body = wake_post(port, cookie, f"/api/user/campaigns/{cid}/claim")
+        try:
+            code, body = wake_post(port, cookie, f"/api/user/campaigns/{cid}/claim")
+        except RuntimeError as e:
+            # 重试也救不回来的网关抖动：只记这一笔失败，不炸整家
+            log(f"[Qoder] {key}（{source}）领取没发出去: {e}")
+            notes.append(f"{key} 领取没发出去")
+            return False
         d = body.get("data") or {}
         benefit = d.get("benefit") or {}
         kind, amount = benefit.get("kind"), benefit.get("amount")
@@ -299,10 +847,20 @@ def collect_qoder(port, cookie):
             word = "已领过" if d.get("replayed") else "补领"
             (replay if d.get("replayed") else fresh).append(f"{kind}×{amount}")
             log(f"[Qoder] {key}（{source}）→ {word} {kind} {amount}")
-            if kind == "CREDITS" and d.get("expiresAt"):
+            # CREDITS 进积分台账（有到期时间才进到期看板）；其它权益（免费调用次数等）
+            # 记 bonus 行：查得到领过什么，但单位不是分，不混进"累计已领多少分"。
+            if d.get("expiresAt") or kind == "CREDITS":
                 LEDGER_LINES.append({"type": "grant", "service": "Qoder",
-                                     "grant_id": d.get("grantId"), "amount": amount,
-                                     "claimed_at": d.get("claimedAt"), "expires_at": d.get("expiresAt")})
+                                     "grant_id": d.get("grantId") or f"qoder-{key}-{datetime.now():%Y-%m-%d}",
+                                     "amount": amount, "claimed_at": d.get("claimedAt"),
+                                     "expires_at": d.get("expiresAt"),
+                                     "account": (wake_uid or "")[:8],
+                                     "account_name": _qoder_name_of(wake_uid)})
+            if kind and kind != "CREDITS":
+                LEDGER_LINES.append({"type": "bonus", "service": "Qoder",
+                                     "grant_id": f"qoder-bonus-{d.get('grantId') or key}-{datetime.now():%Y-%m-%d}",
+                                     "amount": amount, "unit": "次",
+                                     "claimed_at": d.get("claimedAt"), "note": f"{kind} 权益"})
             return True
         log(f"[Qoder] {key}（{source}）领取未成功: {str(body)[:180]}")
         notes.append(f"{key} 领取被拒")
@@ -310,6 +868,7 @@ def collect_qoder(port, cookie):
 
     data = wake_get(port, cookie, "/api/user/campaigns")
     campaigns = data.get("campaigns") or []
+    wake_uid = str(data.get("uid") or "")   # 台账分账号要用：这是谁领的
     for c in campaigns:
         status = str(c.get("claimStatus") or "").upper()
         cid = c.get("campaignId")
@@ -339,17 +898,29 @@ def collect_qoder(port, cookie):
             code, body = wake_post(port, cookie, f"/api/user/activity/claim?activityId={aid}")
             log(f"[Qoder] 额外活动 {aid} → HTTP {code} {str(body)[:160]}")
             if body.get("success"):
-                fresh.append("额外活动")
+                ad = body.get("data") or {}
+                b = ad.get("benefit") or a.get("benefit") or {}
+                kind = str(b.get("kind") or ad.get("kind") or "额外权益")
+                amount = b.get("amount") or ad.get("amount") or 0
+                fresh.append(f"{kind}×{amount}" if amount else kind)
+                LEDGER_LINES.append({"type": "grant" if kind.upper() == "CREDITS" else "bonus",
+                                     "service": "Qoder",
+                                     "grant_id": f"qoder-activity-{aid}-{datetime.now():%Y-%m-%d}",
+                                     "amount": amount, "unit": "分" if kind.upper() == "CREDITS" else "次",
+                                     "claimed_at": ad.get("claimedAt") or f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                                     "expires_at": ad.get("expiresAt"),
+                                     "note": f"活动 {aid}"})
 
     try:
         usage = wake_get(port, cookie, "/api/user/usage")
-        q = usage.get("qoderUsage") or {}
-        add, plan = q.get("addOnQuota") or {}, q.get("userQuota") or {}
+        add = (usage.get("qoderUsage") or {}).get("addOnQuota") or {}
         if add:
             notes.append(f"余额 {add.get('remaining')}/{add.get('total')}")
-            LEDGER_LINES.append({"type": "balance", "service": "Qoder",
-                                 "date": f"{datetime.now():%Y-%m-%d}", "add_on": add, "plan": plan})
-        qoder_inventory(usage)
+        qoder_inventory(usage)   # 快照在盘查函数里记
+        # 导入过的其他 Qoder 账号也领一遍（要知道 Wake 是哪个账号才不会重复领）
+        wake_uid = (usage.get("qoderUsage") or {}).get("userId") or usage.get("userId") or ""
+        if wake_uid:
+            extra = collect_qoder_accounts(wake_uid)
     except RuntimeError as e:
         notes.append(f"余额读不到({e})")
         inventory_add("qoder", "Qoder", "/Applications/Qoder CN.app", note=f"余额读不到({e})")
@@ -363,6 +934,8 @@ def collect_qoder(port, cookie):
         state, detail = "none", "、".join(n for n in notes if not n.startswith("余额"))
     if balance:
         detail = f"{detail}（{balance}）" if detail else balance
+    if extra:
+        detail = f"{detail}｜其他账号 {'、'.join(extra)}" if detail else f"其他账号 {'、'.join(extra)}"
     return {"name": "Qoder", "state": state, "detail": detail or "今天没有可领的活动"}
 
 
@@ -519,6 +1092,7 @@ APP_BASE = HOME / "Library" / "Application Support"
 TRAE_DIRS = ["Trae CN", "TRAE SOLO CN"]
 TRAE_AUTH_KEY = "iCubeAuthInfo://icube.cloudide"
 TRAE_API = "https://api.trae.cn/trae/api/v2/ug/checkin_credits"
+TRAE_USAGE_API = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"
 # 逆向自官方客户端的 iCube 登录态加密常量
 URE = bytes([82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
              124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
@@ -570,22 +1144,46 @@ def trae_device_id():
     return ""
 
 
-def trae_api(url, token, region, device_id):
+def trae_api(url, token, region, device_id, payload=None):
     headers = {"Authorization": f"Cloud-IDE-JWT {token}", "Content-Type": "application/json",
                "x-device-id": device_id}
     if region:
         headers["X-User-Region"] = region
-    _, _, body = http(url, method="POST", headers=headers, body={"req_source": 1})
+    _, _, body = http(url, method="POST", headers=headers,
+                      body={"req_source": 1} if payload is None else payload)
     return body.get("data", body) if isinstance(body, dict) and "data" in body else body
 
 
-def trae_inventory(st):
-    credits = st.get("credits") or 0
+def trae_usage(auth, device_id):
+    """账户总余额（含每月登录赠送、签到奖励等所有还在账上的分）。
+    签到接口的 credits 只是「签到那一份额外」，不代表账户余额——
+    2026-11-24 使用者反馈菜单显示 100、实际应该是四千左右，才找到这个接口。"""
+    st = trae_api(TRAE_USAGE_API, auth["token"],
+                  (auth.get("userRegion") or {}).get("region"), device_id,
+                  {"require_usage": True, "req_source": 1})
+    return st if isinstance(st, dict) else {}
+
+
+def trae_inventory(st, usage=None):
+    extra = st.get("credits") or 0
+    bal = (usage or {}).get("total_balance")
+    summary = (usage or {}).get("usage_summary") or {}
+    if isinstance(bal, (int, float)):
+        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
+                      unit="分", total=summary.get("total_amount") or bal,
+                      remaining=bal, used=summary.get("consumed_amount"),
+                      quota_known=False, expires="接口未提供有效期",
+                      note=f"账户总余额（含每月赠送和签到那份额外 {extra} 分）")
+        # combined=true = 合计口径：App 只跟同口径快照比日均，别拿旧的「签到那份额外」
+        # 当起点，否则 100 → 4068 会被算成"余额变多"，日均那行永远出不来
+        LEDGER_LINES.append(_balance_line("Trae", credits=bal, combined=True))
+        return
+    # 总额度接口失败：这一轮只报签到那份，不写余额快照，免得把台账口径搅乱
     inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
-                  unit="分", total=credits, remaining=credits, purchased=0,
-                  gifted=credits, used=0, quota_known=False,
+                  unit="分", total=extra, remaining=extra, purchased=0,
+                  gifted=extra, used=0, quota_known=False,
                   expires="接口未提供有效期",
-                  note=f"额外 {st.get('extra_credits', 0)}")
+                  note=f"只读到签到那份额外 {st.get('extra_credits', 0)}，总额度接口没返回")
 
 
 def inventory_trae():
@@ -594,9 +1192,15 @@ def inventory_trae():
         name, auth = trae_token()
         if not auth:
             raise RuntimeError("没有可用登录态")
+        dev = trae_device_id()
         st = trae_api(f"{TRAE_API}/status", auth["token"],
-                      (auth.get("userRegion") or {}).get("region"), trae_device_id())
-        trae_inventory(st)
+                      (auth.get("userRegion") or {}).get("region"), dev)
+        usage = {}
+        try:
+            usage = trae_usage(auth, dev)
+        except Exception as e:
+            log(f"[Trae] 总余额接口读不到（签到接口正常）: {e}")
+        trae_inventory(st, usage)
     except Exception as e:
         inventory_add("trae", "Trae CN", "/Applications/Trae CN.app", note=f"读不到（{e}）")
 
@@ -620,14 +1224,16 @@ def collect_trae():
     except Exception as e:
         inventory_add("trae", "Trae CN", "/Applications/Trae CN.app", note=f"网络错误({e})")
         return {"name": "Trae", "state": "error", "detail": f"网络错误({e})"}
-    trae_inventory(st)
-    def book():
-        LEDGER_LINES.append({"type": "balance", "service": "Trae",
-                             "date": f"{datetime.now():%Y-%m-%d}", "credits": st.get("credits")})
+    usage = {}
+    try:
+        usage = trae_usage(auth, dev)
+    except Exception as e:
+        log(f"[Trae] 总余额接口读不到（签到接口正常）: {e}")
+    trae_inventory(st, usage)   # 快照在盘查函数里记
+    before = st.get("credits") or 0
 
     if st.get("checked_in"):
         log(f"[Trae] {name} 今日已签到，积分 {st.get('credits')}")
-        book()
         return {"name": "Trae", "state": "already", "detail": f"今日已签到（{st.get('credits')} 分）"}
     if not st.get("enable"):
         if st.get("code") == 1001:
@@ -641,13 +1247,35 @@ def collect_trae():
         return {"name": "Trae", "state": "error",
                 "detail": f"领取失败：{claim.get('message') or str(claim)[:100]}"}
     try:
-        after = call("status").get("credits")
+        st2 = call("status")
+        try:
+            usage2 = trae_usage(auth, dev)
+        except Exception:
+            usage2 = {}
+        trae_inventory(st2, usage2)   # 领完重读，快照在盘查函数里记新值
+        after = st2.get("credits")
     except Exception:
         after = "?"
-    log(f"[Trae] {name} 签到成功，积分 {after}")
-    LEDGER_LINES.append({"type": "balance", "service": "Trae",
-                         "date": f"{datetime.now():%Y-%m-%d}", "credits": after})
-    return {"name": "Trae", "state": "claimed", "detail": f"签到成功（余额 {after}）"}
+    # Trae 签到接口不给到期时间：只记"领过多少分"，不写 expires_at，就不会进到期看板。
+    # 发放额先从 claim 返回里找，找不到用签到前后余额差兜底。
+    cd = claim.get("data") if isinstance(claim.get("data"), dict) else {}
+    got = 0
+    for v in (claim.get("amount"), claim.get("credits"), cd.get("amount"),
+              (after - before) if isinstance(after, (int, float)) else None):
+        try:
+            n = float(v) if v is not None else 0
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            got = int(n)
+            break
+    LEDGER_LINES.append({"type": "grant", "service": "Trae",
+                         "grant_id": f"trae-checkin-{datetime.now():%Y-%m-%d}",
+                         "amount": got,
+                         "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"})
+    log(f"[Trae] {name} 签到成功，积分 {after}（本轮记 {got} 分进台账）")
+    return {"name": "Trae", "state": "claimed",
+            "detail": f"签到成功（+{got} 分，余额 {after}）" if got else f"签到成功（余额 {after}）"}
 
 
 # ---------------------------------------------------------------- MiniMax Code
@@ -669,7 +1297,15 @@ MINIMAX_HEADERS = {
 
 
 def _write_private(path, text):
-    """同目录临时文件 + 原子替换，权限保持 0600（App 会检查权限，松了它就不认）。"""
+    """同目录临时文件 + 原子替换，权限保持 0600（App 会检查权限，松了它就不认）。
+    写之前先把原文件备份成 .bak（同样 0600）：这些是登录凭据，写坏了账号就掉线，
+    2026-10-24 MiniMax 那次 refresh 事故就是这么来的——留一份旧凭据至少能救回来。"""
+    if path.exists():
+        bak = path.with_name(path.name + ".bak")
+        try:
+            _copy_private(path, bak)
+        except OSError:
+            pass          # 备份失败不拦着写：原文件可能本来就不在（首次运行）
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -678,6 +1314,13 @@ def _write_private(path, text):
         os.fsync(f.fileno())
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+def _copy_private(src, dst):
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as inn:
+        out.write(inn.read())
+    os.chmod(dst, 0o600)
 
 
 @contextmanager
@@ -690,12 +1333,20 @@ def _minimax_lock(timeout=15):
             lockdir.mkdir(mode=0o700)
             break
         except FileExistsError:
+            stale = False
             try:
-                if time.time() - lockdir.stat().st_mtime > 30:
-                    lockdir.rmdir()
-                    continue
+                stale = time.time() - lockdir.stat().st_mtime > 30
             except OSError:
                 pass
+            if stale:
+                try:
+                    lockdir.rmdir()   # 过期锁：删掉再占坑，和旧行为一致
+                    continue
+                except OSError:
+                    # 受限环境下删不掉空目录也别把整家卡死：手册本来就规定
+                    # 「30 秒没动静视为 stale」，按无人持有继续即可。
+                    log("[MiniMax] 过期锁目录删不掉，按无人持有继续")
+                    break
             if time.time() > end:
                 raise RuntimeError("MiniMax 登录文件被占用（App 正在写入），稍后再试")
             time.sleep(0.2)
@@ -790,6 +1441,7 @@ def minimax_call(token, method, path, body=None, raw=False):
 
 
 def minimax_inventory(token):
+    """盘查行 + 余额快照；返回剩余总分（拿不到返回 None）。"""
     try:
         info = minimax_call(token, "POST", "/matrix/api/v1/commerce/get_membership_info",
                             body={}, raw=True)
@@ -807,8 +1459,13 @@ def minimax_inventory(token):
                       quota_known=False,
                       note=f"购买剩余 {s.get('purchased_remaining_amount', '—')} · "
                            f"免费剩余 {s.get('free_remaining_amount', '—')}")
+        remain = num(s.get("total_remaining_amount"))
+        if remain is not None:
+            LEDGER_LINES.append(_balance_line("MiniMax", credits=remain))
+        return remain
     except Exception:
         inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app", note="余额读不到")
+        return None
 
 
 def inventory_minimax():
@@ -816,7 +1473,8 @@ def inventory_minimax():
     try:
         token = minimax_token()
     except RuntimeError as e:
-        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app", note=str(e))
+        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
+                      note=str(e), state_text=short_state(str(e)))
         return
     minimax_inventory(token)
 
@@ -826,14 +1484,16 @@ def collect_minimax():
     try:
         token = minimax_token()
     except RuntimeError as e:
-        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app", note=str(e))
+        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
+                      note=str(e), state_text=short_state(str(e)))
         return {"name": "MiniMax", "state": "error", "detail": str(e)}
     try:
         panel = minimax_call(token, "GET", "/minimax-cloud/api/v1/signin/status")
     except Exception as e:
-        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app", note=f"网络错误({e})")
+        inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
+                      note=f"网络错误({e})", state_text="网络")
         return {"name": "MiniMax", "state": "error", "detail": f"网络错误({e})"}
-    minimax_inventory(token)
+    minimax_inventory(token)   # 快照在盘查函数里记（领完会再读一次覆盖）
 
     today = next((d for d in panel.get("days") or [] if d.get("is_today")), None)
     if not today:
@@ -842,7 +1502,8 @@ def collect_minimax():
     if today.get("status") == 3:
         log(f"[MiniMax] 今日已签到（第 {day_no} 天）")
         return {"name": "MiniMax", "state": "already", "detail": f"今日已签到（第 {day_no} 天）"}
-    if today.get("status") != 1:
+    # 状态 2 实测也能领（2026-10-25 第 2 天状态 2，claim 返回 400 分）；只有 1/2 才去请求
+    if today.get("status") not in (1, 2):
         return {"name": "MiniMax", "state": "none", "detail": f"今天不可领（第 {day_no} 天，状态 {today.get('status')}）"}
 
     try:
@@ -856,15 +1517,301 @@ def collect_minimax():
 
     points = claim.get("points")
     log(f"[MiniMax] 第 {claim.get('day_no')} 天签到成功，+{points} 分")
+    minimax_inventory(token)   # 领完重读，快照在盘查函数里记新值
     exp = claim.get("expire_at_ms")
     if exp:
         LEDGER_LINES.append({
             "type": "grant", "service": "MiniMax", "amount": points,
             "grant_id": f"minimax-{claim.get('claim_id')}",
-            "claimed_at": f"{datetime.utcnow():%Y-%m-%dT%H:%M:%SZ}",
+            "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
             "expires_at": datetime.utcfromtimestamp(exp / 1000).strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
     return {"name": "MiniMax", "state": "claimed", "detail": f"签到成功（第 {claim.get('day_no')} 天 +{points} 分）"}
+
+
+# ---------------------------------------------------------------- CodeBuddy（WorkBuddy 积分）
+# 登录文件是 CodeBuddyExtension 写的明文 JSON（不是钥匙串那份）；积分和 WorkBuddy/CodeBuddy IDE 同一套。
+# 客户端那份只读：续期出来的新链写进自己这份 .codebuddy-auth.json（0600）。
+# 写回客户端文件会把它手里的旧 refreshToken 作废（refresh token 一次性），等于把 IDE 踢下线。
+WB_AUTH = HOME / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info"
+WB_API = "https://copilot.tencent.com"
+WB_GROWTH = "https://www.workbuddy.cn"   # 成长计划（猫猫旅行）只在这个域名，令牌三个域名通用（实测）
+WB_STORE = Path(__file__).resolve().parent / ".codebuddy-auth.json"
+WB_DEAD = Path(__file__).resolve().parent / ".codebuddy-dead"   # 熔断：服务端作废的链，别再拿它撞续期接口
+WB_UA = "CLI/2.108.1 CodeBuddy/2.108.1"
+
+
+class WbAuthError(RuntimeError):
+    """凭据链救不回来（服务端已作废），只能打开 CodeBuddy 重新登录。"""
+
+
+WB_IDE_STATE = HOME / "Library" / "Application Support" / "CodeBuddy CN" / "User" / "globalStorage" / "state.vscdb"
+WB_IDE_KEYCHAIN = "CodeBuddy CN Safe Storage"
+
+
+def workbuddy_ide_auth():
+    """CodeBuddy IDE 自己那份登录态：登录库里 secret://…accessTokencn 一条，Electron safeStorage 加密。
+    IDE 会自己续期，这份通常比扩展目录里的明文副本新。**只读**（mode=ro），绝不写回。"""
+    if not WB_IDE_STATE.exists():
+        raise RuntimeError("没找到 CodeBuddy IDE 的登录库")
+    con = sqlite3.connect(f"file:{WB_IDE_STATE}?mode=ro", uri=True)
+    try:
+        row = con.execute("select value from itemTable where key like '%accessTokencn%'").fetchone()
+    finally:
+        con.close()
+    if not row:
+        raise RuntimeError("CodeBuddy IDE 的登录库里没有登录态那一条")
+    env = json.loads(row[0] if isinstance(row[0], str) else row[0].decode("utf-8", "replace"))
+    data = env.get("data")
+    buf = bytes(data) if isinstance(data, list) else base64.b64decode(data)
+    if buf[:3] != b"v10":
+        raise RuntimeError("登录态加密前缀不是 v10，格式变了")
+    # 30 秒拿不到就当成没授权：宁可退回扩展目录的副本报一句人话，也不把无人值守那轮卡在这
+    p = subprocess.run(["security", "find-generic-password", "-w", "-s", WB_IDE_KEYCHAIN],
+                       capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise RuntimeError("读不到 CodeBuddy 在钥匙串里的口令（授权被拒？）")
+    key = hashlib.pbkdf2_hmac("sha1", p.stdout.strip().encode(), b"saltysalt", 1003, 16)
+    s = json.loads(unpad(AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(buf[3:]), 16).decode("utf-8"))
+    auth = s.get("auth") or {}
+    if not auth.get("accessToken"):
+        raise RuntimeError("CodeBuddy IDE 登录态里没有 accessToken")
+    return auth
+
+
+def _wb_chain():
+    """取当前凭据链。出处优先 IDE 自己那份（它会续期），拿不到再退回扩展目录的明文副本；
+    我们自己刷出来那份只在 seed 对得上时用——seed 是出处 accessToken 的指纹，
+    IDE 续期或你重新登录都会换指纹，旧链自动作废。"""
+    try:
+        auth = workbuddy_ide_auth()
+    except Exception as e:
+        if not WB_AUTH.exists():
+            raise WbAuthError(f"读不到 CodeBuddy 的登录态（{e}），打开一次 CodeBuddy") from e
+        log(f"[CodeBuddy] IDE 登录态读不到，退回扩展目录副本：{e}")
+        auth = json.loads(WB_AUTH.read_text(encoding="utf-8")).get("auth") or {}
+    if not auth.get("accessToken"):
+        raise WbAuthError("CodeBuddy 登录态里没有 accessToken，打开一次 CodeBuddy 重新登录")
+    seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
+    if WB_STORE.exists():
+        try:
+            mine = json.loads(WB_STORE.read_text(encoding="utf-8"))
+        except ValueError:
+            mine = {}
+        if mine.get("seed") == seed and mine.get("accessToken"):
+            return mine
+    return {"seed": seed, "accessToken": auth["accessToken"],
+            "refreshToken": auth.get("refreshToken"),
+            "expiresAt": auth.get("expiresAt") or 0,
+            "domain": auth.get("domain") or "www.codebuddy.cn"}
+
+
+def _wb_refresh(chain):
+    """用 refreshToken 换新链。拿到先落盘再返回——refresh token 是一次性的，不落盘等于把链丢掉。"""
+    if not chain.get("refreshToken"):
+        raise WbAuthError("CodeBuddy 登录文件里没有 refreshToken，打开一次 CodeBuddy 重新登录")
+    if WB_DEAD.exists() and WB_DEAD.read_text(encoding="utf-8").strip() == chain["seed"]:
+        raise WbAuthError("CodeBuddy 登录已失效，打开一次 CodeBuddy 重新登录（已停止自动续期）")
+    for host in (chain.get("domain") or "www.codebuddy.cn", WB_API[8:]):
+        try:
+            _, _, resp = http(f"https://{host}/v2/plugin/auth/token/refresh", method="POST", body={},
+                              headers={"X-Refresh-Token": chain["refreshToken"],
+                                     "X-Auth-Refresh-Source": "plugin", "X-Domain": host,
+                                     "X-Product": "SaaS", "User-Agent": WB_UA,
+                                     "Accept": "application/json"})
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):   # 12153：这条链服务端已作废，重试第二次也不会活
+                _write_atomic(WB_DEAD, chain["seed"])
+                raise WbAuthError("CodeBuddy 登录已失效，打开一次 CodeBuddy 重新登录") from e
+            continue
+        except Exception:
+            continue
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not (isinstance(resp, dict) and resp.get("code") == 0 and data and data.get("accessToken")):
+            continue
+        fresh = {"seed": chain["seed"], "accessToken": data["accessToken"],
+                 "refreshToken": data.get("refreshToken") or chain["refreshToken"],
+                 # 没给 expiresIn 就当不知道到期时间，靠接口 401 触发续期
+                 "expiresAt": int(time.time() * 1000) + int(data["expiresIn"]) * 1000 if data.get("expiresIn") else 0,
+                 "domain": data.get("domain") or chain.get("domain") or "www.codebuddy.cn"}
+        _write_atomic(WB_STORE, json.dumps(fresh, ensure_ascii=False))
+        WB_STORE.chmod(0o600)
+        WB_DEAD.unlink(missing_ok=True)   # 续期成功=链是活的，熔断跟着上一次登录作废
+        until = (f"{datetime.fromtimestamp(fresh['expiresAt'] / 1000):%m-%d %H:%M}"
+                 if fresh["expiresAt"] else "未知")
+        log(f"[CodeBuddy] 凭据已自动续期（有效期到 {until}）")
+        return fresh
+    raise WbAuthError("CodeBuddy 续期失败，打开一次 CodeBuddy 重新登录")
+
+
+def workbuddy_token(refresh_now=False):
+    chain = _wb_chain()
+    expires = chain.get("expiresAt") or 0
+    if refresh_now or (expires and expires / 1000 < time.time() + 300):
+        chain = _wb_refresh(chain)
+    return chain["accessToken"]
+
+
+def workbuddy_call(token, path, body=None, method="POST", host=WB_API):
+    """返回 (code, data)。接口同时用 HTTP 状态码和 body 里的 code 表达结果
+    （今天已签到就是 HTTP 400 + code 10001），所以 4xx 也要把 body 解出来。"""
+    try:
+        code, _, resp = http(host + path, method=method, body=(None if method == "GET" else body or {}),
+                             headers={"Authorization": f"Bearer {token}",
+                                      "User-Agent": "Mozilla/5.0",   # 不带 UA 会被 WAF 拒 403
+                                      "Accept": "application/json"})
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        if e.code in (401, 403):
+            raise WbAuthError("登录态失效，打开一次 CodeBuddy 重新登录") from e
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            # 接口偶尔回 HTML 错误页，去掉标签再截短，别把整段 HTML 写进菜单
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw)).strip()
+            raise RuntimeError(f"HTTP {e.code}：{(text or '接口返回空内容')[:80]}") from e
+    except Exception as e:
+        raise RuntimeError(f"网络错误({e})") from e
+    if isinstance(resp, dict):
+        return code, resp
+    raise RuntimeError(f"返回不是 JSON（HTTP {code}）")
+
+
+def workbuddy_post(path, body=None):
+    """打一次接口，凭据临期就先续期、接口回 401 再续一次。服务端作废的链会把 WbAuthError 抛到顶。"""
+    for attempt in (1, 2):
+        try:
+            return workbuddy_call(workbuddy_token(refresh_now=(attempt == 2)), path, body)
+        except WbAuthError:
+            if attempt == 2:
+                raise
+
+
+def workbuddy_packages():
+    """名下所有积分资源包（免费包/积分包，各有周期）。"""
+    now = datetime.now()
+    payload = {
+        "PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca", "Status": [0, 3],
+        "PackageEndTimeRangeBegin": f"{now:%Y-%m-%d %H:%M:%S}",
+        "PackageEndTimeRangeEnd": f"{now + timedelta(days=101 * 365):%Y-%m-%d %H:%M:%S}",
+    }
+    code, resp = workbuddy_post("/billing/meter/get-user-resource", payload)
+    accounts = (((resp.get("data") or {}).get("Response") or {}).get("Data") or {}).get("Accounts")
+    if code != 200 or accounts is None:
+        raise RuntimeError(f"额度接口异常（HTTP {code} {str(resp.get('msg'))[:60]}）")
+    return accounts
+
+
+def inventory_workbuddy():
+    """盘查行 + 返回剩余积分合计（拿不到返回 None，给台账快照用）。"""
+    try:
+        pkgs = workbuddy_packages()
+    except RuntimeError as e:
+        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+                      note=f"读不到（{e}）", state_text=short_state(str(e)))
+        return None
+    total = sum(p.get("CapacitySize") or 0 for p in pkgs)
+    remain = sum(p.get("CapacityRemain") or 0 for p in pkgs)
+    active = [p for p in pkgs if (p.get("CapacityRemain") or 0) > 0]
+    expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
+    inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+                  unit="分", total=total or None, remaining=remain or None,
+                  purchased=0, gifted=total or None, used=total - remain if total else None,
+                  expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
+                  expires_days=(_days_until(expires) if expires else None),
+                  note=f"与 WorkBuddy 同一账号同一套 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}" if pkgs
+                       else "名下没有积分资源包")
+    LEDGER_LINES.append(_balance_line("CodeBuddy", credits=remain))
+    return remain or None
+
+
+def workbuddy_travel():
+    """WorkBuddy 成长计划·派猫猫旅行：到站就领礼物，空闲且没到今日上限就再派一趟（上限由服务端判）。
+    一趟 1~4 小时、5~10 分；每天三轮各跑一次，到站当天就能领。返回一句人话，坏了也不影响签到。"""
+    try:
+        token = workbuddy_token()
+        _, st = workbuddy_call(token, "/activity/growth/buddy/travel/status", method="GET", host=WB_GROWTH)
+        if st.get("code") != 0:
+            return f"旅行读不到（{str(st.get('msg'))[:40]}）"
+        d = st.get("data") or {}
+        state = str(d.get("state") or "")
+        if state == "arrived":
+            _, r = workbuddy_call(token, "/activity/growth/buddy/travel/claim", host=WB_GROWTH)
+            if r.get("code") != 0:
+                return f"旅行礼物被拒（{str(r.get('msg'))[:40]}）"
+            got = (r.get("data") or {}).get("credit") or d.get("reward_credit") or 0
+            log(f"[CodeBuddy] 猫猫旅行到站，领到 {got} 分")
+            # 旅行礼物没有到期时间：记 bonus 行，只进累计、不进到期看板，
+            # 不写成 grant 免得污染「哪笔先作废」的判断（手册第四节）。
+            if got:
+                LEDGER_LINES.append({"type": "bonus", "service": "CodeBuddy",
+                                     "grant_id": f"workbuddy-travel-{datetime.now():%Y-%m-%d}",
+                                     "amount": got, "unit": "分",
+                                     "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                                     "note": "猫猫旅行"})
+            return f"旅行领到 {got} 分"
+        if state == "idle":
+            if d.get("daily_limit_reached"):
+                return "今日旅行次数已用完"
+            _, cfg = workbuddy_call(token, "/v2/activity/growth/buddy/travel/config",
+                                    method="GET", host=WB_GROWTH)
+            locs = (cfg.get("data") or {}).get("locations") or []
+            if not locs:
+                return "暂无可用旅行地点"
+            loc = locs[0]
+            _, r = workbuddy_call(token, "/v2/activity/growth/buddy/travel/depart",
+                                  body={"location_id": loc.get("id")}, host=WB_GROWTH)
+            if r.get("code") != 0:
+                return f"派出被拒（{str(r.get('msg'))[:40]}）"
+            log(f"[CodeBuddy] 猫猫已派往 {loc.get('name')}")
+            return (f"已派往{loc.get('name')}"
+                    f"（{loc.get('duration_hours_min')}~{loc.get('duration_hours_max')} 小时、"
+                    f"{loc.get('reward_credit_min')}~{loc.get('reward_credit_max')} 分）")
+        if state == "traveling":
+            return "猫猫在路上，到站那轮自动领"
+        return f"旅行状态看不懂（{state or '空'}）：下一轮再试"
+    except RuntimeError as e:
+        return f"旅行失败（{e}）"
+
+
+def collect_workbuddy():
+    """CodeBuddy/WorkBuddy 每日签到，返回 {name, state, detail}。重复调用回 400/10001，不重复发放。"""
+    try:
+        code, resp = workbuddy_post("/billing/meter/daily-checkin")
+    except RuntimeError as e:
+        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+                      note=str(e), state_text=short_state(str(e)))
+        return {"name": "CodeBuddy", "state": "error", "detail": str(e)}
+    remain = inventory_workbuddy()   # 签到已发生在上面；快照在盘查函数里记，领完的数
+    try:
+        travel = workbuddy_travel()
+    except Exception as e:      # 旅行是额外零头，坏了不能把签到整家打成失败
+        travel = f"旅行异常（{e}）"
+    if code == 200 and resp.get("code") == 0:
+        data = resp.get("data") or {}
+        credit = data.get("credit") or 0
+        streak = data.get("streak_days")
+        log(f"[CodeBuddy] 签到成功 +{credit} 分（连续 {streak} 天）")
+        grant = {"type": "grant", "service": "CodeBuddy", "amount": credit,
+                 "grant_id": f"workbuddy-checkin-{datetime.now():%Y-%m-%d}",
+                 "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
+        # 签到返回里没有到期时间；刚发的包 CreateTime 是现在，拿它的 CycleEndTime 记账
+        try:
+            fresh = [p for p in workbuddy_packages()
+                     if (p.get("CreateTime") or 0) >= (time.time() - 180) * 1000]
+            if fresh and fresh[0].get("CycleEndTime"):
+                grant["expires_at"] = f"{fresh[0]['CycleEndTime']}"
+        except RuntimeError:
+            pass
+        LEDGER_LINES.append(grant)
+        suffix = f"，连续 {streak} 天" if streak else ""
+        return {"name": "CodeBuddy", "state": "claimed",
+                "detail": f"签到成功（+{credit} 分{suffix}）｜{travel}"}
+    if resp.get("code") == 10001:
+        log("[CodeBuddy] 今日已签到")
+        return {"name": "CodeBuddy", "state": "already", "detail": f"今日已签到｜{travel}"}
+    return {"name": "CodeBuddy", "state": "error",
+            "detail": f"签到失败（{str(resp.get('msg') or resp)[:80]}）"}
 
 
 # ---------------------------------------------------------------- 汇总
@@ -878,18 +1825,47 @@ def write_status(items):
         {"date": f"{now:%Y-%m-%d}", "ran_at": f"{now:%H:%M}", "items": items},
         ensure_ascii=False, indent=1))
     log(f"结果：{text}")
-    if LEDGER_LINES:
-        seen = set()
-        if LEDGER_FILE.exists():
-            for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+    _flush_ledger_lines()
+
+
+def _flush_ledger_lines(min_gap=0):
+    """LEDGER_LINES 落盘。grant 按 grant_id 去重；balance 行同一家 min_gap 秒内
+    已写过就跳过——--balance 前台高频刷新也写快照（消耗行实时），但不把台账刷爆。"""
+    if not LEDGER_LINES:
+        return
+    last_bal = {}          # service -> (date, at)
+    seen_grants = set()
+    if LEDGER_FILE.exists():
+        for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("grant_id"):
+                seen_grants.add(d["grant_id"])
+            if d.get("type") == "balance" and d.get("service"):
+                last_bal[d["service"]] = (d.get("date") or "", d.get("at") or "")
+    now = datetime.now()
+    out = []
+    for line in LEDGER_LINES:
+        if line.get("grant_id"):
+            if line["grant_id"] in seen_grants:
+                continue      # 同一笔重复领取不重复记账
+            seen_grants.add(line["grant_id"])
+        elif line.get("type") == "balance" and min_gap > 0:
+            date_, at_ = last_bal.get(line.get("service"), ("", ""))
+            if at_:
                 try:
-                    seen.add(json.loads(raw).get("grant_id"))
+                    prev = datetime.strptime(f"{date_} {at_}", "%Y-%m-%d %H:%M")
+                    if (now - prev).total_seconds() < min_gap:
+                        continue
                 except ValueError:
-                    continue
+                    pass      # 旧格式没有 at：当它很久以前，照写
+            last_bal[line.get("service")] = (line.get("date") or "", line.get("at") or "")
+        out.append(line)
+    if out:
         with open(LEDGER_FILE, "a", encoding="utf-8") as f:
-            for line in LEDGER_LINES:
-                if line.get("grant_id") and line["grant_id"] in seen:
-                    continue          # 同一笔重复领取不重复记账
+            for line in out:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
@@ -897,7 +1873,12 @@ def write_status(items):
 KIMI_CFG = HOME / "Library" / "Application Support" / "kimi-desktop" / "daimon-share" / "daimon" / "config.json"
 KIMI_REFRESH_URL = "https://auth.kimi.com/api/account.gateway.v1.AuthService/RefreshToken"
 KIMI_API = "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService"
-ZCODE_LS = HOME / "Library" / "Application Support" / "ZCode" / "session" / "Local Storage" / "leveldb"
+ZCODE_CREDS = HOME / ".zcode" / "v2" / "credentials.json"
+ZCODE_ONBOARD = HOME / ".zcode" / "v2" / "onboarding-record.json"
+ZCODE_QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+ZCODE_BALANCE_URL = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance"
+ZCODE_APP = "/Applications/ZCode.app"
+ZCODE_VERSION_FALLBACK = "3.14.3"
 
 
 def http_kimi(url, method="GET", headers=None, body=None, timeout=20):
@@ -914,6 +1895,8 @@ def http_kimi(url, method="GET", headers=None, body=None, timeout=20):
                 return code, json.loads(raw)
             except ValueError:
                 return code, raw
+        except urllib.error.HTTPError:
+            raise          # 401/403 是掉登录，别当成网络问题吞掉
         except (urllib.error.URLError, TimeoutError) as e:
             last = e
     raise RuntimeError(f"连不上 Kimi（{last}）")
@@ -944,7 +1927,7 @@ def kimi_token():
     code, data = http_kimi(KIMI_REFRESH_URL, method="POST", headers=headers,
                            body={"refreshToken": cred.get("refreshToken", "")})
     if code != 200 or not isinstance(data, dict) or not data.get("accessToken"):
-        raise RuntimeError("Kimi 登录态续期失败，打开一次 Kimi")
+        raise RuntimeError("Kimi 掉登录了：打开 Kimi 重新登录一次，之后自动恢复")
     cred["accessToken"] = data["accessToken"]
     if data.get("refreshToken"):
         cred["refreshToken"] = data["refreshToken"]
@@ -978,47 +1961,335 @@ def inventory_kimi():
         if used_pct is None:
             inventory_add("kimi", "Kimi", "/Applications/Kimi.app",
                           expires=f"套餐到 {_cn_date(end)}" if end else "接口未提供有效期",
+                          expires_days=(_days_until(end) if end else None),
                           note=f"{plan} 套餐；接口没给使用比例")
         else:
             inventory_add("kimi", "Kimi", "/Applications/Kimi.app",
                           unit="%", total=100, remaining=100 - used_pct,
                           purchased=0, gifted=100, used=used_pct,
                           expires=f"套餐到 {_cn_date(end)}" if end else "接口未提供有效期",
+                          expires_days=(_days_until(end) if end else None),
                           note=f"{plan} 套餐；接口只给已用比例，没有绝对分数")
     except Exception as e:
-        inventory_add("kimi", "Kimi", "/Applications/Kimi.app", note=f"读不到（{e}）")
+        msg = human_error(e, "Kimi")
+        inventory_add("kimi", "Kimi", "/Applications/Kimi.app",
+                      note=f"读不到（{msg}）", state_text=short_state(msg))
 
 
-def zcode_quota():
-    if not ZCODE_LS.exists():
-        return None
-    dec = json.JSONDecoder()
-    best = None
-    for f in ZCODE_LS.iterdir():
-        if not f.is_file():
-            continue
+OPENCODE_USAGE_API = "https://opencode.ai/zen/go/v1/usage"
+OPENCODE_AUTH_FILES = [HOME / ".local/share/opencode/auth.json",
+                       HOME / ".config/opencode/auth.json"]
+OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
+
+
+def _opencode_key(rec):
+    if isinstance(rec, str):
+        return rec.strip() or None
+    if isinstance(rec, dict):
+        for k in ("key", "apiKey", "api_key", "token"):
+            v = rec.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return None
+
+
+def opencode_go_key():
+    """OpenCode Go 的 API Key：环境变量 → v2 凭据库 → auth.json。
+    都找不到 = 本机没登录/没接 Go（2026-11-24 实测就是这样，免费模型额度也不在这里显示）。"""
+    for var in ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"):
+        v = os.environ.get(var)
+        if v and v.strip():
+            return v.strip()
+    if OPENCODE_DB.exists():
         try:
-            raw = f.read_bytes().decode("utf-8", "ignore")
-        except OSError:
-            continue
-        idx = 0
-        while True:
-            i = raw.find('"periodEnd"', idx)
-            if i < 0:
-                break
-            idx = i + 1
-            for j in range(i, max(-1, i - 3000), -1):
-                if raw[j] != "{":
+            con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True)
+            try:
+                rows = con.execute("select label, value from credential").fetchall()
+            finally:
+                con.close()
+            for label, value in rows:
+                if not any(k in (label or "").lower() for k in ("go", "zen", "opencode")):
                     continue
                 try:
-                    obj, _ = dec.raw_decode(raw[j:])
-                except ValueError:
+                    rec = json.loads(value)
+                except (TypeError, ValueError):
+                    rec = value
+                key = _opencode_key(rec)
+                if key:
+                    return key
+        except sqlite3.Error as e:
+            log(f"[OpenCode] 读凭据库跳过: {e}")
+    for path in OPENCODE_AUTH_FILES:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for pid in ("opencode-go", "opencode", "opencode-zen"):
+            key = _opencode_key(data.get(pid))
+            if key:
+                return key
+    return None
+
+
+def inventory_doubao():
+    """豆包的 cookie 被 Chromium 加密，解密要碰钥匙串；只为如实标注「没接口」。"""
+    inventory_add("doubao", "Doubao", "/Applications/DoubaoWork.app",
+                  note="余额读不到（没找到接口）", state_text="没接口")
+
+
+def inventory_opencode():
+    """OpenCode Go 订阅：GET /zen/go/v1/usage 只回 5 小时/周/月三个百分比。
+    本机没接 Go 就明确写「没接 Go」，别再说成「本地客户端没有积分」。"""
+    key = opencode_go_key()
+    if not key:
+        inventory_add("opencode", "OpenCode", "/Applications/OpenCode.app",
+                      quota_known=False, state_text="没接 Go",
+                      note="没找到 OpenCode Go 的 API Key：在 OpenCode 里 /connect 选 OpenCode Go、"
+                           "粘贴订阅页的 Key 后这里就会显示；免费模型额度是另一套，不在这里")
+        return
+    try:
+        code, data = http(OPENCODE_USAGE_API,
+                          headers={"Authorization": f"Bearer {key}",
+                                   "Accept": "application/json"})
+        if code != 200 or not isinstance(data, dict):
+            raise RuntimeError(f"HTTP {code}")
+        usage = data.get("usage") or {}
+        monthly = usage.get("monthly") or {}
+        used_pct = monthly.get("percent")
+        if not isinstance(used_pct, (int, float)):
+            raise RuntimeError("接口没给百分比")
+    except Exception as e:
+        msg = human_error(e, "OpenCode")
+        inventory_add("opencode", "OpenCode", "/Applications/OpenCode.app",
+                      quota_known=False, note=f"读不到（{msg}）",
+                      state_text=short_state(msg))
+        return
+    remain = max(0.0, 100.0 - used_pct)
+    bits = []
+    for k, label in (("rolling", "5小时"), ("weekly", "本周"), ("monthly", "本月")):
+        w = usage.get(k) or {}
+        if isinstance(w.get("percent"), (int, float)):
+            bits.append(f"{label}已用 {w['percent']:.0f}%")
+    reset = monthly.get("resetsAt")
+    expires, days = "接口未提供有效期", None
+    try:
+        ts = float(reset)
+        if ts > 1e12:
+            ts /= 1000
+        when = datetime.fromtimestamp(ts)
+        if when > datetime.now():
+            expires = f"本月额度 {_cn_date(f'{when:%Y-%m-%d %H:%M}')} 重置"
+            days = (when - datetime.now()).total_seconds() / 86400
+    except (TypeError, ValueError, OSError):
+        pass
+    inventory_add("opencode", "OpenCode Go", "/Applications/OpenCode.app",
+                  unit="%", total=100, remaining=round(remain, 1),
+                  purchased=0, gifted=100, used=used_pct,
+                  expires=expires, expires_days=days,
+                  note=("OpenCode Go 订阅限额 · " + " · ".join(bits)) if bits else
+                       "OpenCode Go 订阅限额（接口只给百分比）")
+
+
+def zcode_secret():
+    """ZCode 本机凭据的兜底密钥（抄 CreditDaddy）：SHA256("zcode-credential-fallback:<平台>:<home>:<用户名>")。"""
+    user = os.environ.get("USER") or HOME.name
+    return hashlib.sha256(f"zcode-credential-fallback:darwin:{HOME}:{user}".encode()).digest()
+
+
+def _b64u(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+ZCODE_KEY_FILE = BASE_DIR / ".zcode-key"   # 钥匙串密钥的本地缓存（0600）：定时任务不碰钥匙串
+ZCODE_KEYCHAIN = "ZCode Credential Encryption"
+
+
+def zcode_os_key():
+    """ZCode 新版（enc:v2:os:）的密钥：钥匙串条目解 base64url 得 32 字节。
+    读一次就缓存在 .zcode-key（0600）——定时任务在无人值守时读钥匙串会弹窗卡住（2026-11-23 使用者换 BigModel 登录后格式变了）。"""
+    try:
+        cached = ZCODE_KEY_FILE.read_bytes()
+        if len(cached) == 32:
+            return cached
+    except OSError:
+        pass
+    p = subprocess.run(["security", "find-generic-password", "-w", "-s", ZCODE_KEYCHAIN],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        raise RuntimeError("读不到 ZCode 在钥匙串里的加密密钥（授权被拒？）")
+    key = _b64u(p.stdout.strip())
+    if len(key) != 32:
+        raise RuntimeError("ZCode 钥匙串密钥长度不对")
+    _write_bytes_atomic(ZCODE_KEY_FILE, key)
+    return key
+
+
+def zcode_creds():
+    """解 ~/.zcode/v2/credentials.json。
+    两种格式都支持：旧 enc:v1:<n>.<t>.<c>（兜底密钥）与 2026-11-23 起的新版
+    enc:v2:os:<nonce-hex>:<nonce>.<tag>.<ct>（钥匙串密钥，ZCode 换成 BigModel 手机验证码登录后启用）。"""
+    if not ZCODE_CREDS.exists():
+        raise RuntimeError("没找到 ZCode 的登录文件，打开一次 ZCode")
+    v1_key = zcode_secret()
+    v2_key = None
+    out = {}
+    for k, v in json.loads(ZCODE_CREDS.read_text(encoding="utf-8")).items():
+        if not isinstance(v, str):
+            continue
+        try:
+            if v.startswith("enc:v1:"):
+                nonce, tag, ct = v[7:].split(".")
+                out[k] = AES.new(v1_key, AES.MODE_GCM, nonce=_b64u(nonce))                     .decrypt_and_verify(_b64u(ct), _b64u(tag)).decode("utf-8")
+            elif v.startswith("enc:v2:"):
+                parts = v.split(":")
+                n, t2, c = parts[4].split(".")
+                if v2_key is None:
+                    v2_key = zcode_os_key()
+                out[k] = AES.new(v2_key, AES.MODE_GCM, nonce=_b64u(n)) \
+                    .decrypt_and_verify(_b64u(c), _b64u(t2)).decode("utf-8")
+        except RuntimeError:
+            raise
+        except Exception:
+            continue
+    return out
+
+
+def zcode_app_version():
+    try:
+        with open(f"{ZCODE_APP}/Contents/Info.plist", "rb") as f:
+            return plistlib.load(f).get("CFBundleShortVersionString") or ZCODE_VERSION_FALLBACK
+    except Exception:
+        return ZCODE_VERSION_FALLBACK
+
+
+def zcode_tokens(creds):
+    """zcodejwttoken 排第一：zcode.z.ai 的计费口只认它（实测 oauth token 回 401）；
+    bigmodel 的 coding plan 口要的是 oauth token。"""
+    active = (creds.get("oauth:active_provider") or "zai").strip()
+    out = []
+    for k in ("zcodejwttoken", f"oauth:{active}:access_token",
+              "oauth:bigmodel:access_token", "oauth:zai:access_token"):
+        v = (creds.get(k) or "").strip()
+        if len(v) > 20 and v not in out:
+            out.append(v)
+    if not out:
+        raise RuntimeError("ZCode 登录文件里没有可用 token（兜底密钥解不出），打开一次 ZCode 重新登录")
+    return out
+
+
+def zcode_get(url, token, mid=None, version=None):
+    """GET 一个 JSON。计费口缺 X-Device-Mid 会回 400 parameter error（实测），所以那个头是必需的。"""
+    version = version or zcode_app_version()
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": f"ZCode/{version}",
+               "Accept": "application/json", "x-request-id": os.urandom(16).hex()}
+    if mid:
+        headers.update({"X-Device-Mid": mid, "X-ZCode-App-Version": version, "X-Platform": "darwin",
+                        "X-Release-Channel": "stable", "X-Os-Category": "macos",
+                        "X-Client-Language": "zh-CN", "X-Client-Timezone": "Asia/Shanghai",
+                        "HTTP-Referer": "https://zcode.z.ai", "X-Title": "Z Code@electron"})
+    try:
+        _, _, resp = http(url, headers=headers)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            resp = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f"HTTP {e.code}") from e
+    if not isinstance(resp, dict):
+        raise RuntimeError("返回不是 JSON")
+    return resp
+
+
+def _zcode_ok(resp):
+    """业务成功：没有 code 或 code 是 0/200，且 success 不为 false。"""
+    return resp.get("code") in (None, 0, 200) and resp.get("success") is not False
+
+
+def _zcode_ms(v):
+    """秒/毫秒混着来，统一成毫秒；拿不到返回 None。"""
+    n = _num_or_none(v)
+    if not n or n <= 0:
+        return None
+    return int(n * 1000) if n < 1e12 else int(n)
+
+
+def zcode_parts():
+    """实时额度，返回 (额度项列表, 来源说明)。
+    列表为空是接口给的实时结论「名下没有生效中的套餐」，不是读不到——不再回落到本地缓存充数。"""
+    creds = zcode_creds()
+    tokens = zcode_tokens(creds)
+    version = zcode_app_version()
+    errors = []
+    for t in tokens:   # 1) bigmodel 的 coding plan 窗口额度
+        try:
+            resp = zcode_get(ZCODE_QUOTA_URL, t, version=version)
+        except RuntimeError as e:
+            errors.append(f"coding plan {e}")
+            continue
+        if not _zcode_ok(resp):
+            errors.append(f"coding plan：{str(resp.get('msg'))[:40]}")
+            continue
+        parts = []
+        for l in ((resp.get("data") or {}).get("limits") or []):
+            # 这个接口的 usage 是配额总量、currentValue 是已用（抄 CreditDaddy，别按字面理解）
+            total = _num_or_none(l.get("usage")) or 0
+            used = _num_or_none(l.get("currentValue")) or 0
+            parts.append({
+                "name": {"TOKENS_LIMIT": "提示次数", "TIME_LIMIT": "使用时长"}.get(l.get("type"), str(l.get("type") or "额度")),
+                "unit": {"TOKENS_LIMIT": "次", "TIME_LIMIT": "分钟"}.get(l.get("type"), ""),
+                "total": total, "used": used,
+                "remaining": _num_or_none(l.get("remaining")) if l.get("remaining") is not None else max(0, total - used),
+                "expires": _zcode_ms(l.get("nextResetTime")), "recurring": True,
+            })
+        if parts:
+            return parts, f"bigmodel coding plan · ZCode {version}"
+    mid = None
+    try:
+        mid = json.loads(ZCODE_ONBOARD.read_text(encoding="utf-8")).get("deviceMid")
+    except Exception:
+        pass
+    for t in tokens:   # 2) zcode.z.ai 的 Start Plan / 活动余额
+        try:
+            resp = zcode_get(f"{ZCODE_BALANCE_URL}?app_version={version}", t, mid=mid, version=version)
+        except RuntimeError as e:
+            errors.append(f"计费余额 {e}")
+            continue
+        if not _zcode_ok(resp):
+            errors.append(f"计费余额：{str(resp.get('msg'))[:40]}")
+            continue
+        data = resp.get("data") or {}
+        parts = []
+        for b in (data.get("balances") or []):
+            total = _num_or_none(b.get("total_units")) or 0
+            used = _num_or_none(b.get("used_units")) or 0
+            remain = _num_or_none(b.get("remaining_units") if b.get("remaining_units") is not None
+                                 else b.get("available_units"))
+            parts.append({"name": b.get("show_name") or b.get("name") or b.get("entitlement_id") or "额度",
+                          "unit": "token" if b.get("unit_type") == "token" else str(b.get("unit_type") or ""),
+                          "total": total, "used": used,
+                          "remaining": remain if remain is not None else max(0, total - used),
+                          "expires": _zcode_ms(b.get("expire_at") or b.get("period_end")),
+                          "recurring": bool(b.get("period") and b.get("period") != "one_time")})
+        # balances 会为空（活动权益还没到生效时间），这时从生效套餐的权益里派生，pending 的记 0
+        now_ms = int(time.time() * 1000)
+        for p in (data.get("plans") or []):
+            if str(p.get("status") or "").lower() != "active" or data.get("balances"):
+                break
+            for e in (p.get("entitlements") or []):
+                grant = _num_or_none(e.get("grant_units")) or 0
+                starts = _zcode_ms(e.get("effective_at") or p.get("starts_at"))
+                if grant <= 0 or str(e.get("unit_type")) != "token":
                     continue
-                if isinstance(obj, dict) and "periodEnd" in obj:
-                    if best is None or obj.get("periodEnd", 0) > best.get("periodEnd", 0):
-                        best = obj
-                    break
-    return best
+                parts.append({"name": e.get("show_name") or e.get("entitlement_id") or "活动额度",
+                              "unit": "token", "total": grant, "used": 0,
+                              "remaining": 0 if (starts and starts > now_ms) else grant,
+                              "pending": bool(starts and starts > now_ms),
+                              "expires": _zcode_ms(e.get("expire_at") or p.get("ends_at")), "recurring": False})
+        return parts, (f"zcode.z.ai 计费余额 · ZCode {version}" + ("" if mid else "（缺设备号）")
+                       + "；额度只给 Z.ai 的 GLM-5.4 / 5.3-Flash，ZCode 里选 BigModel 或别的模型时不走这份")
+    raise RuntimeError("；".join(errors[:2]) or "两家接口都没返回额度")
 
 
 def _token_amount(n):
@@ -1029,30 +2300,74 @@ def _token_amount(n):
     return str(n)
 
 
+def zcode_night_card(claim=False):
+    """ZCode 每天 19:00 的免费 Token 卡（Global Build）。先只读：把 preview 的真实结构记进日志，
+    确认字段后再开 claim——没见过真实返回就盲领，可能领错东西。
+    19 点前直接跳过；失败只记一句，不影响别的家。"""
+    if datetime.now(CST).hour < 19:
+        return
+    try:
+        creds = zcode_creds()
+        tok = (creds.get("zcodejwttoken") or creds.get("oauth:bigmodel:access_token")
+               or creds.get("oauth:zai:access_token"))
+        if not tok:
+            return
+        try:
+            mid = json.loads(ZCODE_ONBOARD.read_text(encoding="utf-8")).get("deviceMid")
+        except Exception:
+            mid = None
+        ver = zcode_app_version()
+        r = zcode_get(f"https://zcode.z.ai/api/v1/zcode-plan/billing/preview"
+                      f"?app_version={ver}&platform=darwin-arm64", tok, mid=mid, version=ver)
+    except Exception as e:
+        log(f"[ZCode] 夜间卡查询失败：{e}")
+        return
+    plans = (r.get("data") or {}).get("plans") or []
+    if not plans:
+        log("[ZCode] 夜间卡：现在没有可领的卡")
+        return
+    log(f"[ZCode] 夜间卡：{len(plans)} 个可领，结构 {json.dumps(plans[0], ensure_ascii=False)[:400]}")
+    if not claim:
+        return
+    # TODO(2026-11-23)：看到真实 preview 结构后，在这里按 plan_id 领取（先确认是否需要验证码）
+
+
 def inventory_zcode():
     try:
-        q = zcode_quota()
-        if not q:
-            raise RuntimeError("本机还没有额度缓存，打开一次 ZCode")
-        unit = q.get("unit") or q.get("number") or 0
-        used = q.get("usage") or 0
-        remain = q.get("remaining")
-        if remain is None:
-            remain = unit - used
-        end = q.get("periodEnd")
-        when = time.strftime("%m-%d %H:%M", time.localtime(end / 1000)) if end else "?"
-        period = q.get("period") or ""
-        label = {"one_time": "一次性", "daily": "每日", "weekly": "每周", "monthly": "每月"}.get(period, period)
-        cycle = f"有效期到 {when}" if period == "one_time" else f"{label}重置 {when}"
-        expired = "（缓存已过期，打开 ZCode 刷新）" if end and end / 1000 < time.time() else ""
-        inventory_add("zcode", "ZCode", "/Applications/ZCode.app",
-                      unit="token", total=unit, remaining=remain,
-                      purchased=0, gifted=unit, used=used,
-                      expires=f"有效期到 {_cn_date(when)}" if when != "?" else "接口未提供有效期",
-                      note=f"套餐 {q.get('planId', '?')}（{label or '额度'}）；"
-                           f"已用 {_token_amount(used)}；{cycle}{expired}")
+        parts, source = zcode_parts()
     except Exception as e:
-        inventory_add("zcode", "ZCode", "/Applications/ZCode.app", note=f"读不到（{e}）")
+        inventory_add("zcode-0", "ZCode", ZCODE_APP, note=f"读不到（{e}）")
+        return
+    if not parts:
+        # 不给数字：接口确认名下没有套餐，不是"额度已用完"，也不能当成读不到
+        inventory_add("zcode-0", "ZCode", ZCODE_APP, unit="", quota_known=False,
+                      expires="名下没有生效中的套餐",
+                      note=f"实时读数（{source}）")
+        return
+    for n, p in enumerate(parts):
+        total, used, remain = p["total"], p["used"], p["remaining"]
+        name = f"ZCode {p['name']}" + ("（未生效）" if p.get("pending") else "")
+        if p["expires"]:
+            when = datetime.fromtimestamp(p["expires"] / 1000)
+            expired = when.timestamp() <= time.time()
+            when_text = _cn_date(when.strftime("%Y-%m-%d %H:%M"))
+            expires = (f"{when_text} 重置" if p.get("recurring") else f"有效期到 {when_text}")
+            if expired:
+                expires = f"{when_text} 已到期"
+            days = None if expired else (when.timestamp() - time.time()) / 86400
+            if expired:          # 窗口已过：没用的额度作废，不再算成剩余
+                total, used, remain = total, total, 0
+            if p.get("pending"):   # 活动权益还没到生效时间，别报成"已用完"
+                expires = f"{when_text} 起生效"
+                days = (when.timestamp() - time.time()) / 86400
+        else:
+            expires, days, name = "接口未提供有效期", None, f"ZCode {p['name']}"
+        inventory_add(f"zcode-{n}", name, ZCODE_APP,
+                      unit=p["unit"] or "token",
+                      total=total or None, remaining=remain,
+                      purchased=0, gifted=p["total"], used=used,
+                      expires=expires, expires_days=days,
+                      note=f"{source}；已用 {_token_amount(int(used))}，剩 {_token_amount(int(remain))}")
 
 
 DEEPSEEK_KEY_FILE = BASE_DIR / ".deepseek-key"
@@ -1101,51 +2416,61 @@ def inventory_deepseek():
     info = next((i for i in infos if i.get("currency") == "CNY"), infos[0])
     total = num(info.get("total_balance"))
     unit = "元" if info.get("currency") == "CNY" else (info.get("currency") or "")
-    granted_expires = deepseek_granted_expires()
+    granted = num(info.get("granted_balance"))
+    granted_expires = deepseek_granted_expires() if (granted or 0) > 0 else ""
     inventory_add("deepseek", "DeepSeek", "/Applications/DeepSeek Harness.app",
                   unit=unit, total=total, remaining=total,
                   purchased=num(info.get("topped_up_balance")),
-                  gifted=num(info.get("granted_balance")), used=0, quota_known=False,
-                  expires=f"赠送到 {_cn_date(granted_expires)}" if granted_expires else "接口未提供有效期",
+                  gifted=granted, used=0, quota_known=False,
+                  expires=(f"赠送到 {_cn_date(granted_expires)}" if granted_expires
+                           else ("赠送余额已用完" if (granted or 0) <= 0 else "接口未提供有效期")),
+                  expires_days=_days_until(granted_expires),
                   note=f"充值 {info.get('topped_up_balance')} · "
                        f"赠送 {info.get('granted_balance')}（{info.get('currency')}）")
 
 
 # ---------------------------------------------------------------- 活动监控
 WATCH_FILE = BASE_DIR / "活动提醒.json"
+# 2026-10-25 瘦身：只留真正抓得到内容的页面。按 活动提醒.json 的基线记录，
+# 11 页里只有 Qoder 两个活动文档页和文心快码文档页抓到过句子（其余全是前端渲染的空壳，
+# 每轮白跑网络请求）。要扩覆盖就换真数据源（RSS/官方接口），别靠加首页 URL。
 WATCH_PAGES = [
     ("Qoder", "https://docs.qoder.cn/events/100credits"),
-    ("Qoder", "https://docs.qoder.cn/events/flashoffer"),
-    ("Qoder", "https://qoder.cn/activities"),
-    ("Trae", "https://www.trae.cn/"),
-    ("MiniMax", "https://www.minimaxi.com/blog"),
-    ("Kimi", "https://www.kimi.com/"),
-    ("智谱", "https://www.zhipuai.cn/"),
-    ("通义", "https://tongyi.aliyun.com/"),
-    ("豆包", "https://www.doubao.com/"),
-    ("CodeBuddy", "https://copilot.tencent.com/"),
     ("文心快码", "https://aca.bce.baidu.com/doc/COMATE/s/rlnvnio4a"),
 ]
 WATCH_KEY = re.compile(r"积分|额度|免费|赠送|领取|活动|福利|credit", re.I)
 WATCH_ACTION = re.compile(r"领|赠|送|免费|活动|福利|优惠|加赠", re.I)
 
 
-def _watch_lines(url):
-    """把页面里像"活动公告"的句子挑出来；前端渲染的页面会挑不到，正常。"""
-    raw, last = None, None
-    # 直连偶尔被重置，退回系统代理再试一次
+def _fetch_page_raw(url):
+    """抓页面原文；直连偶尔被重置，退回系统代理再试一次。
+    docs.qoder.cn 会强制 gzip（就算请求头写 identity），urllib 不会自动解，这里自己解。"""
+    last = None
     for opener in (NO_PROXY, PROXIED):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": MINIMAX_UA})
             with opener.open(req, timeout=10) as resp:
-                raw = resp.read(600_000).decode("utf-8", "ignore")
-            break
-        except (urllib.error.URLError, TimeoutError) as e:
+                data = resp.read(2_000_000)
+                if "gzip" in (resp.headers.get("Content-Encoding") or "").lower():
+                    data = gzip.decompress(data)
+                return data[:600_000].decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise RuntimeError("活动页 404（可能已下线）") from e
             last = e
-    if raw is None:
-        raise last or RuntimeError("抓取不了")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+    raise last or RuntimeError("抓取不了")
+
+
+def _html_text(raw):
     raw = re.sub(r"<script.*?</script>|<style.*?</style>", " ", raw, flags=re.S | re.I)
-    text = html_lib.unescape(re.sub(r"<[^>]+>", "\n", raw))
+    return html_lib.unescape(re.sub(r"<[^>]+>", "\n", raw))
+
+
+def _watch_lines(url):
+    """把页面里像"活动公告"的句子挑出来；前端渲染的页面会挑不到，正常。"""
+    text = _html_text(_fetch_page_raw(url))
     out = []
     for piece in text.splitlines():
         line = re.sub(r"\s+", " ", piece).strip()
@@ -1176,12 +2501,14 @@ def scan_campaigns():
     for source, url in WATCH_PAGES:
         try:
             lines = _watch_lines(url)
-        except Exception:
-            log(f"[活动] {source} 抓取跳过（网络暂时不通）")
+        except Exception as e:
+            log(f"[活动] {source} 抓取跳过（{e}）")
             continue
         hashes = pages.get(url)
         fresh = 0
         for line in lines:
+            if "已结束" in line:
+                continue   # 页面上的历史活动：别当新活动记，也别拿去弹提醒
             if line in known:
                 continue
             h = hashlib.md5(line.encode("utf-8")).hexdigest()
@@ -1202,7 +2529,95 @@ def scan_campaigns():
     return items
 
 
-LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax"}
+# ---------------------------------------------------------------- 免费模型活动
+# Qoder 上一个"某某模型限时免费"就会在活动文档侧栏挂一页（标题带"限时免费"）。
+# 从任意一张活动页的侧栏拿全部活动页标题来发现新活动，不必每加一个模型就改代码；
+# 结束时间只从正文"活动时间"那一段取，不猜。
+# 原来抓 /events/flashoffer 的侧栏；那页 2026-11-23 已 404。改抓 docs 的 llms.txt——
+# 它是稳定的全站索引，活动页都带标题（已结束的会标「已结束」），不依赖某张页面还活着。
+FREE_MODEL_DISCOVERY = "https://docs.qoder.cn/llms.txt"
+CST = timezone(timedelta(hours=8))
+
+
+def _campaign_end(text):
+    """返回 (结束时间, 状态)。结束时间只认"…起至 X 月 X 日 HH:MM"；
+    页面明说"结束时间将提前公告"= 还没定，状态 open。"""
+    flat = re.sub(r"\s+", " ", text)
+    hit = re.search(r"活动时间\s*[：:]?\s*(.{0,260})", flat)
+    if not hit:
+        return None, "unknown"
+    seg = hit.group(1)
+    m = re.search(r"至\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})[:：](\d{2})", seg)
+    if m:
+        year_m = re.search(r"(\d{4})\s*年", seg)
+        year = int(m.group(1) or (year_m.group(1) if year_m else datetime.now().year))
+        month, day, hour, minute = (int(m.group(i)) for i in (2, 3, 4, 5))
+        try:
+            # 用当月 1 日加偏移量，31 日 24:00 这类跨月写法也能算对
+            end = datetime(year, month, 1, tzinfo=CST) + timedelta(
+                days=day - 1, hours=hour, minutes=minute)
+        except ValueError:
+            return None, "unknown"
+        return end, ("ended" if end <= datetime.now(CST) else "active")
+    if "结束时间将提前" in flat:
+        return None, "open"
+    return None, "unknown"
+
+
+def scan_free_models():
+    """抓 Qoder 活动页，记下各模型免费期的结束时间。抓不到就沿用上次的记录。"""
+    prev = {}
+    if INV_FILE.exists():
+        try:
+            for m in json.loads(INV_FILE.read_text(encoding="utf-8")).get("free_models") or []:
+                if m.get("name"):
+                    prev[m["name"]] = m
+        except ValueError:
+            prev = {}
+    try:
+        raw = _fetch_page_raw(FREE_MODEL_DISCOVERY)
+    except Exception as e:
+        log(f"[活动] 免费模型活动页抓取跳过（{e}）")
+        return list(prev.values())
+    pages = {}
+    for title, url in re.findall(r"- \[([^\]]+)\]\((https://docs\.qoder\.cn/events/[^)]+\.md)\)", raw):
+        title = html_lib.unescape(title).strip()
+        if "已结束" in title:
+            continue
+        if not any(k in title for k in ("免费使用", "限时免费", "免费额度")):
+            continue
+        pages[url] = title
+    if not pages:
+        return []   # 索引抓通了、没有在办的免费活动：如实清空（抓取失败才沿用上次）
+    out = []
+    for url_md, title in pages.items():
+        url = url_md[:-3]   # 展示用去掉 .md
+        name = re.sub(r"\s*限时免费.*$", "", title).strip() or title
+        try:
+            page_raw = _fetch_page_raw(url_md)
+        except Exception:
+            log(f"[活动] {name} 活动页抓取跳过")
+            if name in prev:
+                out.append(prev[name])
+            continue
+        end, status = _campaign_end(_html_text(page_raw))
+        if status == "unknown" and name in prev:
+            out.append(prev[name])
+            continue
+        out.append({"name": name, "url": url,
+                    "end": end.isoformat() if end else None,
+                    "end_text": _cn_date(end.isoformat()) if end else "",
+                    "status": status,
+                    "note": "官方未公布截止时间，结束前会在活动页公告"
+                            if status == "open" else ""})
+    if out:
+        log("免费模型活动：" + "；".join(
+            f"{m['name']} 至 {m['end_text']}" if m.get("end_text")
+            else f"{m['name']} 未公布截止" for m in out))
+    return out
+
+
+LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax", "codebuddy": "CodeBuddy"}
 
 
 def _merge_last_numbers(new, old):
@@ -1211,15 +2626,48 @@ def _merge_last_numbers(new, old):
         return new
     if old.get("total") is None:
         return new
+    # quota_known=false 且没数字：这是"实时确认没有额度/套餐"的说明行，不是刷新失败，
+    # 不能把旧数字抄回来再标"上次读数"（ZCode 名下没套餐时会被顶成旧余额）
+    if new.get("quota_known") is False:
+        return new
     for field in ("unit", "total", "remaining", "purchased", "gifted", "used",
                   "quota_known", "expires"):
         new[field] = old.get(field)
+    # 旧读数不知道自己现在还剩多久：清掉旧的 expires_days，别让过期项继续显示绿色“N 天后”
+    new["expires_days"] = None
+    new["stale"] = True
     new["note"] = f"上次读数（本次刷新失败：{new.get('note') or '未知错误'}）"
     return new
 
 
-def write_inventory(campaigns=None):
-    """积分盘查：能读到的余额 + 本机台账记录到的领取总数 + 最近的活动。"""
+def credentials_health():
+    """只读能确切知道到期的凭据，提前提醒「哪天要重新导入」。
+    只报 Qoder 导入账号：它约一个月过期、本项目不自动刷 refreshToken，到期必须人工重新导入。
+    MiniMax / Kimi 的短时效 access token 由客户端自动续期，CodeBuddy 由脚本自动续期，
+    拿它们的到期时间做提醒会变成误报，所以一律不预测。返回里不含任何 token。"""
+    out = []
+    try:
+        accounts = qoder_accounts_load()
+    except Exception:
+        accounts = []
+    for a in accounts:
+        raw = str(a.get("expiresAt") or "")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        days = (dt - datetime.now(timezone.utc)).total_seconds() / 86400
+        label = a.get("phoneTail") or (a.get("name") or "账号")[:12]
+        out.append({"name": f"Qoder（{label}）", "expires_at": dt.isoformat(),
+                    "days": round(days, 1),
+                    "hint": "重新双击「导入桌面端Qoder账号.command」"})
+    return out
+
+
+def write_inventory(campaigns=None, free_models=None):
+    """积分盘查：能读到的余额 + 本机台账记录到的领取总数 + 最近的活动 + 免费模型活动。"""
     granted = {}
     expiry = {}
     since = None
@@ -1229,25 +2677,42 @@ def write_inventory(campaigns=None):
                 d = json.loads(raw)
             except ValueError:
                 continue
-            if d.get("type") == "grant" and d.get("service"):
+            # bonus 是"领到了但接口不给到期"的零头（猫猫旅行、非积分权益、额外活动）：
+            # 单位是分的算进累计已领，次数的不混进来；到期看板仍只读有 expires_at 的记录。
+            if d.get("type") in ("grant", "bonus") and d.get("service"):
                 svc = d["service"]
-                granted[svc] = granted.get(svc, 0) + (d.get("amount") or 0)
+                if d.get("type") == "grant" or (d.get("unit") or "分") == "分":
+                    granted[svc] = granted.get(svc, 0) + (d.get("amount") or 0)
                 day = (d.get("date") or d.get("claimed_at") or "")[:10]
                 if day and (since is None or day < since):
                     since = day
-                exp = (d.get("expires_at") or "")[:10]
-                if exp and (svc not in expiry or exp < expiry[svc]):
-                    expiry[svc] = exp
+                exp = d.get("expires_at") or ""
+                exp_dt = None
+                if exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        exp_dt = None
+                # 只算还没过期的：作废的额度不再当成"还在"
+                if exp_dt and exp_dt > datetime.now(timezone.utc):
+                    if svc not in expiry or exp < expiry[svc][0]:
+                        expiry[svc] = (exp, exp_dt)
     for row in INVENTORY:
         if row["claimed"] is None:
             total = granted.get(LEDGER_NAMES.get(row["key"]))
             row["claimed"] = total if total else None
-        if not row.get("expires"):
-            day = expiry.get(LEDGER_NAMES.get(row["key"]))
-            if day:
-                row["expires"] = f"最早 {_cn_date(day)} 到期"
+        # 没有数字的状态行（如 Wake 掉登录时的「Qoder（自动领通道）」）不挂到期日：
+        # 那是台账里别的账号的日期，挂上去会让人以为这行也有余额
+        status_only = row.get("quota_known") is False and row.get("total") is None and row.get("remaining") is None
+        if not row.get("expires") and not status_only:
+            hit = expiry.get(LEDGER_NAMES.get(row["key"]))
+            if hit:
+                row["expires"] = f"最早 {_cn_date(hit[0])} 到期"
+                row["expires_days"] = (hit[1] - datetime.now(timezone.utc)).total_seconds() / 86400
             elif row["key"] in ("qoder", "minimax"):
-                row["expires"] = "还没记录到到期时间"
+                row["expires"] = "暂无未过期的领取记录"
     prev = {}
     if INV_FILE.exists():
         try:
@@ -1258,7 +2723,9 @@ def write_inventory(campaigns=None):
     INVENTORY[:] = [_merge_last_numbers(row, prev.get(row["key"])) for row in INVENTORY]
     _write_atomic(INV_FILE, json.dumps(
         {"updated_at": f"{datetime.now():%Y-%m-%d %H:%M}", "claimed_since": since or "",
-         "apps": INVENTORY, "campaigns": campaigns or []}, ensure_ascii=False, indent=1))
+         "apps": INVENTORY, "campaigns": campaigns or [],
+         "free_models": free_models or [],
+         "credentials": credentials_health()}, ensure_ascii=False, indent=1))
 
 
 def quit_wake():
@@ -1278,38 +2745,81 @@ def main():
         port, started_wake = ensure_wake()
         items.append(collect_qoder(port, wake_cookie(port)))
     except Exception as e:
-        log(f"[Qoder] {e}")
-        items.append({"name": "Qoder", "state": "error", "detail": str(e)})
-        inventory_add("qoder", "Qoder", "/Applications/Qoder CN.app",
-                      note=f"余额读不到（{e}）")
+        say = human_error(e, "Qoder")
+        log(f"[Qoder] {say}（原始：{e}）")
+        item = {"name": "Qoder", "state": "error", "detail": say}
+        # Wake 掉登录不该把健康的直连账号一起拖死：它们照领照读
+        try:
+            lines = collect_qoder_accounts("")
+            inventory_qoder_accounts()
+        except Exception as e2:
+            log(f"[Qoder] 直连账号也读不到: {e2}")
+            lines = []
+        # 领取通道（QoderWake）坏了、但积分已由直连账号领齐：结论按"已领到"算，
+        # 不把整家报成异常；故障本身仍写在明细里，去「今日明细」能看见该做什么。
+        # 一条链坏了不许把同一家其它健康链一起报死（手册第六节）。
+        # 「今天没有可领的活动」是正常状态（那家活动结束或还没开），不算故障——只有真失败才把整家报异常
+        bad_words = ("失败", "读不到", "被拒", "没发出去", "凭据已失效", "错误")
+        direct_ok = (bool(lines)
+                     and any(("领到" in s or "今日已领" in s) for s in lines)
+                     and not any(any(w in s for w in bad_words) for s in lines))
+        if direct_ok:
+            item["state"] = "claimed" if any("领到" in s for s in lines) else "already"
+            item["detail"] = f"已由直连账号领齐（{say}）｜" + "、".join(lines)
+        elif lines:
+            item["detail"] = say + "｜直连不受影响：" + "、".join(lines)
+        items.append(item)
+        # 不给 quota_known 默认 True：否则 _merge_last_numbers 会把几天前的旧余额抄回来当成"上次读数"，
+        # 而现在两个导入账号各有实时行，旧数字只会让人以为余额没变（2026-11-13 买积分后看不到就是这类错觉）
+        if WAKE_BIN.exists():   # 没装 Wake 就不留这张占位行
+            inventory_add("qoder", "Qoder（自动领通道）", "/Applications/Qoder CN.app",
+                          quota_known=False, note=f"余额读不到（{say}）",
+                          state_text=short_state(say))
     try:
         items.append(collect_trae())
     except Exception as e:
-        log(f"[Trae] {e}")
-        items.append({"name": "Trae", "state": "error", "detail": str(e)})
+        say = human_error(e, "Trae")
+        log(f"[Trae] {say}（原始：{e}）")
+        items.append({"name": "Trae", "state": "error", "detail": say})
         inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
-                      note=f"余额读不到（{e}）")
+                      note=f"余额读不到（{say}）", state_text=short_state(say))
     try:
         items.append(collect_minimax())
     except Exception as e:
-        log(f"[MiniMax] {e}")
-        items.append({"name": "MiniMax", "state": "error", "detail": str(e)})
+        say = human_error(e, "MiniMax")
+        log(f"[MiniMax] {say}（原始：{e}）")
+        items.append({"name": "MiniMax", "state": "error", "detail": say})
         inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
-                      note=f"余额读不到（{e}）")
+                      note=f"余额读不到（{say}）")
+    try:
+        items.append(collect_workbuddy())
+    except Exception as e:
+        say = human_error(e, "CodeBuddy")
+        log(f"[CodeBuddy] {say}（原始：{e}）")
+        items.append({"name": "CodeBuddy", "state": "error", "detail": say})
+        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+                      note=f"余额读不到（{say}）")
     finally:
         if started_wake:
             quit_wake()
     inventory_kimi()
     inventory_zcode()
+    zcode_night_card()
     inventory_deepseek()
-    for key, name, app, detail in (
-        ("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app", "余额读不到（token 被系统钥匙串加密）"),
-        ("doubao", "Doubao", "/Applications/DoubaoWork.app", "余额读不到（没找到接口）"),
-        ("opencode", "OpenCode", "/Applications/OpenCode.app", "本地客户端，没有积分"),
-    ):
-        inventory_add(key, name, app, note=detail)
+    # 纯只读的余额盘查偶发抖动：等一秒重试一次。各 inventory_* 失败时写「读不到」、
+    # 成功时按 key 覆盖同一行，所以重跑是安全的；领取链路一律不重试
+    # （MiniMax 的 refresh token 一次性，重复消费会把账号踢下线）。
+    for key in [k for k in ("kimi", "deepseek") if k in FAILED_READS]:
+        time.sleep(1)
+        try:
+            BALANCE_REFRESH[key]()
+            log(f"[盘查] {key} 首次读不到，重试一次")
+        except Exception as e:
+            log(f"[盘查] {key} 重试仍读不到：{e}")
+    inventory_doubao()
+    inventory_opencode()
     write_status(items)
-    write_inventory(scan_campaigns())
+    write_inventory(scan_campaigns(), scan_free_models())
     return 0
 
 
@@ -1317,14 +2827,18 @@ BALANCE_REFRESH = {
     "qoder": inventory_qoder,
     "trae": inventory_trae,
     "minimax": inventory_minimax,
+    "codebuddy": inventory_workbuddy,
     "kimi": inventory_kimi,
-    "zcode": inventory_zcode,
+    "doubao": inventory_doubao,
+    "opencode": inventory_opencode,
+    "zcode": inventory_zcode,       # 双桶套餐会出两行（zcode-0 / zcode-1）
     "deepseek": inventory_deepseek,
 }
 
 
 def refresh_balance(key):
-    """只刷新一家余额，合并进 积分盘查.json，不动其他家的数据。"""
+    """只刷新一家余额，合并进 积分盘查.json，不动其他家的数据。
+    一家可能出多行（ZCode 双桶），逐行按 key 合并。"""
     global QUIET
     if not acquire_run_lock():
         return 0
@@ -1333,7 +2847,6 @@ def refresh_balance(key):
     BALANCE_REFRESH[key]()
     if not INVENTORY:
         return 1
-    new = INVENTORY[0]
     data = {}
     if INV_FILE.exists():
         try:
@@ -1341,28 +2854,63 @@ def refresh_balance(key):
         except ValueError:
             data = {}
     apps = data.get("apps") or []
-    for i, old in enumerate(apps):
-        if old.get("key") == key:
+    # 家族前缀：--balance zcode 要替换 zcode-0 / zcode-1 两行
+    def in_family(k):
+        return k == key or k.startswith(key + "-")
+    old_by_key = {a.get("key"): a for a in apps if in_family(a.get("key") or "")}
+    apps = [a for a in apps if not in_family(a.get("key") or "")]
+    for new in INVENTORY:
+        old = old_by_key.get(new["key"])
+        if old is not None:
             if new.get("claimed") is None:
                 new["claimed"] = old.get("claimed")
-            if not new.get("expires"):
+            status_only = (new.get("quota_known") is False
+                           and new.get("total") is None and new.get("remaining") is None)
+            if not new.get("expires") and not status_only:
                 new["expires"] = old.get("expires")
-            apps[i] = _merge_last_numbers(new, old)
-            break
-    else:
-        apps.append(new)
+                new["expires_days"] = old.get("expires_days")
+        apps.append(_merge_last_numbers(new, old))
     data["apps"] = apps
     data["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     _write_atomic(INV_FILE, json.dumps(data, ensure_ascii=False, indent=1))
+    # 前台刷新也写余额快照（消耗行跟着实时走），但同一家 10 分钟内只记一条
+    _flush_ledger_lines(min_gap=600)
     return 0
 
 
 if __name__ == "__main__":
+    if "--import-qoder" in sys.argv:
+        try:
+            c = import_qoder_desktop()
+        except RuntimeError as e:
+            print(f"导入失败：{e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"已导入桌面端账号 {c['name'] or c['uid'][:8]}"
+              f"（本地账号表共 {len(qoder_accounts_load())} 个，凭据到 {(c['expiresAt'] or '?')[:10]}）")
+        print("在 Qoder 里切到另一个账号登录一次，再跑一遍这个脚本，两家余额就能同时显示。")
+        sys.exit(0)
+    if "--list-qoder-accounts" in sys.argv:
+        print(json.dumps(qoder_accounts_for_switch(), ensure_ascii=False))
+        sys.exit(0)
+    if "--switch-qoder" in sys.argv:
+        i = sys.argv.index("--switch-qoder")
+        uid = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        if not uid:
+            print("用法: 领积分.py --switch-qoder <uid 前 8 位> [--close-qoder]", file=sys.stderr)
+            sys.exit(2)
+        try:
+            r = switch_qoder_account(uid, close_client="--close-qoder" in sys.argv)
+        except Exception as e:
+            print(f"切换失败：{e}")
+            sys.exit(1)
+        print(("已经是这个账号了：" if r.get("already") else "切换成功：") + r["name"]
+              + ("" if r.get("already") else f"｜重新打开 Qoder 就生效｜原文件备份：{r['backup']}"))
+        sys.exit(0)
     if "--balance" in sys.argv:
         i = sys.argv.index("--balance")
         key = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         if key not in BALANCE_REFRESH:
-            print("用法: 领积分.py --balance qoder|trae|minimax|kimi|zcode", file=sys.stderr)
+            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek", file=sys.stderr)
             sys.exit(2)
         sys.exit(refresh_balance(key))
     sys.exit(main())
