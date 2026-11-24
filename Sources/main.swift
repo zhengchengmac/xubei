@@ -472,11 +472,9 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     if burnLines.isEmpty { burnLines = ["还没有用量快照"] }
     lines += burnLines
 
+    // 新活动：菜单栏标题打个星号提醒，条数交给「活动」菜单的数字徽标，别在正文里再写一遍
     let fresh = freshCampaigns(campaigns, now: now)
-    if !fresh.isEmpty {
-        title += " ★"
-        lines[0] += "｜新活动 \(fresh.count) 条"
-    }
+    if !fresh.isEmpty { title += " ★" }
 
     // 菜单头两行：结论 + 补充
     var head: String
@@ -494,45 +492,12 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             sub = bad.map { "\($0.name)：\($0.detail)" }.joined(separator: "；")
         } else {
             head = "今天 \(s.ran_at) 已领齐"
-            // 补充行固定拆成两段：第一段余额，第二段到期 + 新活动。
-            // 全挤一行的话会在窄菜单里折成三行，把「（MiniMax）」「新活动」甩到末尾独成一截，很难读。
-            var balanceBits: [String] = []
-            var eventBits: [String] = []
-            // 优先用盘查里的实时余额：Wake 掉线后台账没有新快照，旧数会一直挂在这（2026-11-13 买了积分仍显示旧值）
-            if let q = apps.first(where: { $0.key == "qoder" && $0.remaining != nil })
-                ?? apps.first(where: { $0.key.hasPrefix("qoder-") && ($0.expires ?? "").hasPrefix("桌面端在用") && $0.remaining != nil })
-                ?? apps.first(where: { $0.key.hasPrefix("qoder-") && $0.remaining != nil }),
-               let remaining = q.remaining {
-                let denom = q.basis ?? q.total
-                var bit = "Qoder 剩 \(fmtAmount(remaining))" + (denom.map { " / \(fmtAmount($0))" } ?? "")
-                if let total = denom, total > 0 {
-                    bit += String(format: "（%.0f%%）", min(remaining, total) / total * 100)
-                }
-                balanceBits.append(bit)
-            } else if let last = ledger.last(where: { $0.type == "balance" && $0.service == "Qoder" && $0.add_on != nil }),
-                      let remaining = last.add_on?.remaining {
-                balanceBits.append("Qoder 剩 \(remaining)")
-            }
-            if let first = grants.min(by: { $0.1 < $1.1 }) {
-                let df = DateFormatter()
-                df.dateFormat = "M月d日"
-                let day = df.string(from: first.1)
-                // 前一段已经写了 Qoder，同一家的到期就别再把名字重复一遍
-                eventBits.append(first.0.hasPrefix("Qoder")
-                    ? "最早到期 \(day) \(first.2) 分"
-                    : "\(day) 最早到期 \(first.2) 分（\(first.0)）")
-            }
-            sub = [balanceBits, eventBits]
-                .map { $0.joined(separator: " · ") }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
+            // 下面「额度」里已经有 Qoder 的余额和到期，结论行不再重复一遍
+            sub = ""
         }
     } else {
         head = "还没有记录"
         sub = "点一次「立即领一次」"
-    }
-    if !fresh.isEmpty {
-        sub += (sub.isEmpty ? "" : " · ") + "新活动 \(fresh.count) 条"
     }
 
     // 3 天内到期且还有余额：单独一行，并让图标出现提醒，别让它作废；
@@ -610,17 +575,19 @@ func nameColWidth(_ apps: [InvApp]) -> CGFloat {
     return apps.reduce(148) { max($0, ($1.name as NSString).size(withAttributes: attrs).width + 8) }
 }
 
-/// 菜单里最近三条活动，一行一句
-func campaignLines(_ campaigns: [Campaign]) -> [String] {
+/// 菜单「活动」里要列的条目：同一活动被两张页抓到只留一条，已结束的不列，新的在前
+func campaignItems(_ campaigns: [Campaign]) -> [Campaign] {
     var seen = Set<String>()
-    let live = campaigns.reversed().filter { c in
+    return campaigns.reversed().filter { c in
         guard !c.text.contains("已结束") else { return false }
-        return seen.insert(c.text).inserted   // 同一活动被两张页都抓到，只显示一次
+        return seen.insert(c.text).inserted
     }
-    return live.prefix(3).map { c in
-        let text = c.text.count > 40 ? String(c.text.prefix(40)) + "…" : c.text
-        return "\(c.source)：\(text)"
-    }
+}
+
+/// 这条活动是不是 24 小时内新抓到的（和菜单栏弹提醒用同一套判据）
+func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
+    guard let t = minuteFormat.date(from: c.found_at) else { return false }
+    return now.timeIntervalSince(t) < 86400
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
@@ -1558,7 +1525,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let deadCount = deadApps.count + endedModels.count
         var detailTexts = Array(detailLines.dropFirst())
         detailTexts += activeModels.map { freeModelSummary($0, now: now) }
-        detailTexts += campaignLines(campaigns)
+        // 活动不再混在「到期与活动」里：它有自己的菜单，能点开网页
         let rowW = menuRowWidth(apps: activeApps, deadCount: deadCount,
                                 hasDetail: !detailTexts.isEmpty)
 
@@ -1666,6 +1633,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             detailHost.isEnabled = true
             detailHost.submenu = detailRoot
             menu.addItem(detailHost)
+        }
+
+        // 「活动」：有活动才出现，标题带条数；每一条点一下就开浏览器看活动页。
+        // 以前活动只写一句「Qoder：匿名模型 HungryG…」，点不动，等于知道了也没法看。
+        let campItems = campaignItems(campaigns)
+        if !campItems.isEmpty {
+            let campMenu = NSMenu(title: "活动")
+            campMenu.autoenablesItems = false
+            for c in campItems {
+                let text = c.text.count > 40 ? String(c.text.prefix(40)) + "…" : c.text
+                let freshTag = campaignIsFresh(c, now: now) ? "新 · " : ""
+                let row = NSMenuItem(title: "\(freshTag)\(c.source)：\(text)",
+                                     action: #selector(openCampaign(_:)), keyEquivalent: "")
+                row.target = self
+                if let url = c.url, !url.isEmpty {
+                    row.representedObject = url
+                    row.toolTip = "\(url)\n点一下用浏览器打开"
+                } else {
+                    row.isEnabled = false
+                    row.toolTip = "这条没抓到链接，去对应客户端看"
+                }
+                campMenu.addItem(row)
+            }
+            let host = NSMenuItem(title: "活动 \(campItems.count)", action: nil, keyEquivalent: "")
+            host.isEnabled = true
+            host.submenu = campMenu
+            host.toolTip = "共 \(campItems.count) 条，点开选一条用浏览器看详情"
+            menu.addItem(host)
         }
 
         menu.addItem(.separator())
@@ -1845,6 +1840,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 活动条目点一下就开浏览器：只有使用者亲手点才会发生，定时任务不会自己弹网页
+    @objc func openCampaign(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String,
+              let url = URL(string: text) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     @objc func openLog() {
         // 在访达里选中日志文件，不去猜默认 App（使用者要求：别打开浏览器）
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: LOG_FILE)])
@@ -1897,7 +1899,6 @@ if CommandLine.arguments.contains("--render-rows") {
     let activeModels = freeModels.filter { !modelIsEnded($0, now: now) }
     let endedModels = freeModels.filter { modelIsEnded($0, now: now) }
     let detailTexts = Array(lines.dropFirst()) + activeModels.map { freeModelSummary($0, now: now) }
-        + campaignLines(campaigns)
     // 和 rebuildMenu 用同一个算宽函数，渲染出来的才是菜单里真实的宽度
     let w = menuRowWidth(apps: activeApps, deadCount: deadApps.count + endedModels.count,
                          hasDetail: !detailTexts.isEmpty)
