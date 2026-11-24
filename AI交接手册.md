@@ -14,7 +14,8 @@
 
 账号相关的东西全在工作目录里、全在 `.gitignore` 里：`.deepseek-key`、`.deepseek-expires`、`.qoder-pat`、
 `.qoder-accounts.json`、`.qoder-wake-uid`、`.zcode-key`、`.codebuddy-auth.json`、`领积分台账.jsonl`、
-`积分盘查.json`、`今日状态.json`、`最新状态.txt`、`活动提醒.json`、`*.log`、`build/`、`.venv/`。
+`积分盘查.json`、`今日状态.json`、`最新状态.txt`、`活动提醒.json`、各类日志，以及打包产物和 Python 虚拟环境
+（这两样跑过 `./build.sh` / `./install.sh` 才会出现，见 `.gitignore`）。
 
 **提交前逐项确认没把上面任何一个带进 staged**；`git add -A` 一律禁止。
 
