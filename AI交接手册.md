@@ -35,6 +35,12 @@
 
 ## 变更记录
 
+### 2026-11-25 菜单栅格按 macOS 27 实测重设
+- 症状：「活动」的图标比「详情 / 操作 / 关于」靠右一格。
+- 量法：临时写了个程序把真菜单弹出来，`cacheDisplay` 后按像素扫亮列——带图标的系统菜单项图标墨迹起于 **16.5pt**、标题墨迹起于 **36pt**；自绘行原来按 `GRID_ICON_X=18` / `GRID_TEXT_X=42` 画，所以整体右移 2–6pt。
+- 改：`GRID_ICON_X 18→16`、`GRID_TEXT_X 42→36`，SF Symbol 帧另设 `ICON_INK_X=15`。改完实测自绘行图标 16.5pt、标题 36.5pt，和系统行差不到 0.5pt。
+- 验证：`--render-rows` 出图逐行扫像素；`--dump-menu` 看层级；重新打包同步 `/Applications` 后冒烟通过。
+
 ### 2026-11-25 结论行补图标，图标列统一
 - `HeaderRow` 现在按状态在图标列画 SF Symbol：还没跑 `clock`、已领齐 `checkmark.circle`、有异常 `exclamationmark.triangle`、正在领 `hourglass`、没记录 `questionmark.circle`；文字仍从 42pt 起，和 `详情`/`活动`/`操作`/`关于` 同一列。
 - `--dump-menu` 给带图的菜单项打 `[图标]` 标记，核对「哪一行漏了图标」不用肉眼数。

@@ -561,9 +561,14 @@ func fmtAmount(_ n: Double) -> String {
 }
 
 /// 菜单栅格：自定义行要和系统菜单项（图标列≈18、标题列≈42）共用一套竖线，否则混排会错位
-let GRID_ICON_X: CGFloat = 18
-let GRID_TEXT_X: CGFloat = 42
+// 这两根竖线是照系统菜单项实测的（macOS 27）：带图标的菜单项图标墨迹起于 16.5pt、标题墨迹起于 36pt。
+// 以前写 18 / 42（旧版 macOS 的图标列 + 标题列），自绘行因此比系统行整体右移，图标尤其明显。
+let GRID_ICON_X: CGFloat = 16
+let GRID_TEXT_X: CGFloat = 36
 let GRID_RIGHT: CGFloat = 16
+/// 自绘行里 SF Symbol 的帧起点。系统菜单项（详情/关于）的图标墨迹实测起于 16pt，
+/// 而 12pt 的符号在自己 16×16 的帧里还有约 1pt 内缩，所以帧要落在 15 才和系统对齐（2026-11-25 量的）。
+let ICON_INK_X: CGFloat = 15
 let MENU_MIN_W: CGFloat = 340
 let MENU_MAX_W: CGFloat = 470
 
@@ -744,7 +749,7 @@ final class HeaderRow: NSView {
             .applying(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
         if let icon = NSImage(systemSymbolName: headerSymbol(head), accessibilityDescription: nil)?
             .withSymbolConfiguration(cfg) {
-            icon.draw(in: NSRect(x: GRID_ICON_X, y: headY + (headSize.height - 16) / 2,
+            icon.draw(in: NSRect(x: ICON_INK_X, y: headY + (headSize.height - 16) / 2,
                                  width: 16, height: 16))
         }
         (head as NSString).draw(at: NSPoint(x: GRID_TEXT_X, y: headY),
@@ -826,7 +831,7 @@ final class ActivityRow: NSView {
             .applying(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
         if let icon = NSImage(systemSymbolName: "gift", accessibilityDescription: nil)?
             .withSymbolConfiguration(cfg) {
-            icon.draw(in: NSRect(x: GRID_ICON_X, y: (bounds.height - 16) / 2, width: 16, height: 16))
+            icon.draw(in: NSRect(x: ICON_INK_X, y: (bounds.height - 16) / 2, width: 16, height: 16))
         }
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
