@@ -1337,13 +1337,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 只刷新当前前台这家的余额。间隔按数据源成本分级：
     /// 读本地缓存零网络 → 10 秒（现在没有这种家了）；直连接口一次 0.3~1 秒 → 15 秒（zcode 2026-11-04 起也走接口）；
     /// kimi 的 token 15 分钟一换、每次都要写回凭据文件 → 30 秒；
-    /// qoder 要起停 QoderWake（约 8 秒）→ 120 秒。
+    /// qoder 还装着 QoderWake 时要起停守护进程（约 8 秒）→ 120 秒；卸载后只读直连 → 15 秒。
     func refreshBalance(force: Bool = false) {
         guard let key = activeKey, balanceProcess == nil else { return }
         let interval: TimeInterval
         switch key {
         case "kimi": interval = 30
-        case "qoder": interval = 120
+        case "qoder":
+            // 「qoder」主行只有 QoderWake 在链路里时才生成；它不在了就说明余额
+            // 全部来自导入账号的直连接口，跟其它直连家同档。
+            let hasWakeRow = (loadInventory()?.apps ?? []).contains { $0.key == "qoder" }
+            interval = hasWakeRow ? 120 : 15
         default: interval = 15
         }
         if !force, let last = lastBalance[key], Date().timeIntervalSince(last) < interval { return }
@@ -1540,16 +1544,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 var rows = allRows
                 if key == "qoder" {
-                    // 桌面端当前在用、而且是导入账号（实时值）时优先显示它；
-                    // 否则显示自动领那个账号，不把别的账号当当前值
-                    if let using = allRows.first(where: {
-                        $0.key.hasPrefix("qoder-") && $0.key != "qoder-hint"
-                            && ($0.expires ?? "").hasPrefix("桌面端在用")
-                    }) {
-                        rows = [using]
-                    } else {
-                        rows = allRows.filter { $0.key == "qoder" }
-                    }
+                    // 判据跟菜单主区 qoderPrimary 同一个入口：桌面端在用的导入账号优先，
+                    // 没有就退回导入账号里第一个有数字的行。QoderWake 卸载后不再生成
+                    // 「qoder」占位行，只认它会导致前台 Qoder 余额显示成「 —」。
+                    let primary = qoderPrimary(inv?.apps ?? []) ?? "qoder"
+                    rows = allRows.filter { $0.key == primary }
+                    if rows.isEmpty { rows = allRows.filter { $0.key == "qoder" } }
                 }
                 if rows.isEmpty {
                     status?.button?.title = " —"

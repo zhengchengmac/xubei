@@ -35,6 +35,20 @@
 
 ## 变更记录
 
+### 2026-11-25 卸载 QoderWake CN 也不影响两个账号领分（先把路修干净，暂不卸载）
+
+- **背景**：使用者问「QoderWake CN 卸载了，有没有办法不影响两个账号积分的领取」。核实后答案是「本来就不影响」，但代码里还有几处会误导 / 残留的地方，一并修完。
+- **账号**：`.qoder-accounts.json` 两个账号（2770 / 2775），`.qoder-wake-uid` 指向的正是 2775 —— **Wake 绑的就是两个账号之一，不是第三个**，卸载不会丢账号。
+- **实证**：11-13 Wake 掉登录、11-25 11:12 Wake 通道故障，两轮都是两个直连账号各领 100 分。
+- **改动**：
+  - `wake_available()` 统一判据（二进制不在 / `XUPEI_NO_WAKE=1` 视为无 Wake）；`main()` 里「无 Wake」提升为**正常路径** `collect_qoder_direct_only()`，不再走异常兜底、不再出现「没装 / 下一轮自动重试」这类故障文案，也不再等桌面端刷活动编号。
+  - 判据抽成唯一的 `qoder_direct_verdict()`，正常路径和异常兜底共用；`none`（活动结束没东西可领）不再误报 `error`。
+  - `_wake_uid()` 在无 Wake 时返回空，不再往台账写已退役通道的 `balance` 僵尸行；`inventory_qoder()` 无 Wake 时直接读直连、不起守护进程、不留占位行。
+  - `human_error()` 的 Qoder 401 提示改成「Qoder 桌面端登录 + 重新导入」，不再指向可能已卸载的 QoderWake CN。
+  - Swift 前台 Qoder 余额改用 `qoderPrimary()` 这个同一入口选行，卸载后不会显示成「 —」；刷新档位按有没有 `qoder` 主行自适应 120 / 15 秒。
+- **验证**：`XUPEI_NO_WAKE=1` 模拟卸载（不动真 Wake、不落盘），两账号都返回「今日已领」、盘查两行、台账无僵尸行；`swiftc -typecheck`、`py_compile`、冒烟全过；App 重打包。
+- **边界**：**没有真的卸载 QoderWake CN**（不可逆操作，使用者此前定的是暂不动）。真卸载后唯一长期差异是 2775 这个账号不再由 Wake 维护登录态，改用导入凭据，约一个月到期需重新导入——`credentials_health()` 会提前提醒。
+
 ### 2026-11-25 卸载 CodeBuddy CN：凭据改为自持
 
 - **背景**：使用者要求卸载 CodeBuddy CN（App 已移入废纸篓，`~/Library/Application Support/CodeBuddy CN`、`CodeBuddyExtension` 两个数据目录保留，可回滚）。

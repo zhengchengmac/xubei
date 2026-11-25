@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """每天自动领取 AI 编程工具的免费积分：Qoder 系 + Trae CN + MiniMax Code + CodeBuddy。
 
-Qoder 不打开桌面端也能领：让常驻程序 QoderWake CN 的本机服务代领。
+Qoder 有两条互不依赖的领取通道：QoderWake CN 的本机服务（装着时才走），
+以及桌面端导入账号走 openapi 直连（两个账号各领一遍，不依赖 Qoder 桌面端开着）。
+没装 / 卸载 QoderWake CN 也照领，走的是同一套直连接口（2026-11-25 核实）。
 Trae 读本地登录态换 token 直连接口。
 MiniMax Code 读本地 OAuth 凭据；token 快过期时续期，先写回再领。
 CodeBuddy 读 CodeBuddyExtension 的明文登录文件直连签到接口（积分与 WorkBuddy 同一套）。
@@ -116,7 +118,7 @@ def log(msg):
 
 
 # 各家掉登录时该打开哪个软件重登（报错只许说人话 + 怎么办，不许把 HTTP 原文塞进菜单）
-RELOGIN_APP = {"Qoder": "QoderWake CN", "Trae": "Trae CN",
+RELOGIN_APP = {"Qoder": "Qoder CN", "Trae": "Trae CN",
                "MiniMax": "MiniMax Code", "CodeBuddy": "WorkBuddy", "WorkBuddy": "WorkBuddy"}
 
 
@@ -128,6 +130,9 @@ def human_error(e, family):
         m = re.search(r"HTTP (?:Error )?(\d{3})", s)
         code = int(m.group(1)) if m else None
     if code in (401, 403) or "Unauthorized" in s or "invalid_grant" in s:
+        if family == "Qoder":
+            # 直连凭据失效时正确动作是重新导入桌面端登录态，不是去点一个可能已卸载的 Wake
+            return "Qoder 直连凭据失效：在 Qoder 桌面端登录该账号，再双击「导入桌面端Qoder账号.command」"
         app = RELOGIN_APP.get(family, family)
         lead = f"{family} 自动领" if app != family else family
         return f"{lead} 掉登录了：打开 {app} 重新登录一次，之后自动恢复"
@@ -317,6 +322,16 @@ def quit_app(pids, label):
 WAKE_BIN = WAKE_DIR / "qoderwake-cn"
 
 
+def wake_available():
+    """Qoder 是否该走 QoderWake 通道。
+
+    QoderWake 只是可选通道之一：二进制不在（卸载了）时走导入账号的 openapi 直连，
+    这是正常路径而不是故障，不抛异常、不写「没装」的报错占位行。
+    XUPEI_NO_WAKE=1 只用于本机验证「卸载后」的行为，绝不动用户机器上的 Wake。
+    """
+    return WAKE_BIN.exists() and os.environ.get("XUPEI_NO_WAKE") != "1"
+
+
 def ensure_wake():
     """确保 QoderWake 本机服务可用，返回 (端口, 是否本次任务启动)。
 
@@ -326,7 +341,7 @@ def ensure_wake():
     port = wake_port()
     if port_open(port):
         return port, False
-    if not WAKE_BIN.exists():
+    if not wake_available():
         raise RuntimeError("本机没装 QoderWake，不影响直连账号领取")
     proc = subprocess.Popen([str(WAKE_BIN), "__daemon", "--host", "127.0.0.1", "--port", str(port)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -746,6 +761,13 @@ def _qoder_label(acct):
 
 
 def _wake_uid():
+    """Wake 通道当前是哪个账号。
+
+    装着但掉线时仍返回旧 uid，让直连账号替它补写余额快照（消耗行不冻结）；
+    已经卸载 / 禁用时返回空，别再往台账写「自动领通道」这条已退役通道的僵尸余额行。
+    """
+    if not wake_available():
+        return ""
     try:
         return QODER_WAKE_UID.read_text(encoding="utf-8").strip()
     except OSError:
@@ -805,6 +827,11 @@ def inventory_qoder_accounts(wake_id=""):
 
 def inventory_qoder():
     """给菜单栏实时刷新用：只读余额，不领取。"""
+    if not wake_available():
+        # 卸载 QoderWake 后余额全部来自导入账号的直连接口：不必起停守护进程，
+        # 也不留「自动领通道」的读不到占位行。
+        inventory_qoder_accounts()
+        return
     try:
         port, started = ensure_wake()
         try:
@@ -816,7 +843,7 @@ def inventory_qoder():
         qoder_inventory(usage)
     except Exception as e:
         # 不给数字：旧余额抄回来会让人以为"买了积分没到账"（2026-11-13 就是这么被误会的）
-        if WAKE_BIN.exists():   # 没装 Wake 就不留这张占位行（2026-11-13 使用者问「没装还能不能领」，答案是能）
+        if wake_available():   # 没装 Wake 就不留这张占位行（没装就没得修，留着只会误导）
             msg = human_error(e, "Qoder")
             inventory_add("qoder", "Qoder（自动领通道）", "/Applications/Qoder CN.app",
                           quota_known=False, note=f"余额读不到（{msg}）",
@@ -937,6 +964,39 @@ def collect_qoder(port, cookie):
     if extra:
         detail = f"{detail}｜其他账号 {'、'.join(extra)}" if detail else f"其他账号 {'、'.join(extra)}"
     return {"name": "Qoder", "state": state, "detail": detail or "今天没有可领的活动"}
+
+
+# 没装 QoderWake 时，Qoder 这一家的结论只由导入账号的直连结果决定。
+# 判据集中在这里：main() 的正常路径和异常兜底共用，别两处各写一套。
+QODER_BAD_WORDS = ("失败", "读不到", "被拒", "没发出去", "凭据已失效", "错误")
+
+
+def qoder_direct_verdict(lines):
+    """把各导入账号的直连结果归纳成 (state, detail)。只有真失败才报 error。"""
+    if not lines:
+        return "error", "没有导入 Qoder 账号：在 Qoder 桌面端登录该账号后双击「导入桌面端Qoder账号.command」"
+    bad = any(any(w in s for w in QODER_BAD_WORDS) for s in lines)
+    if not bad and any(("领到" in s or "今日已领" in s) for s in lines):
+        return ("claimed" if any("领到" in s for s in lines) else "already"), "、".join(lines)
+    if not bad:
+        # 活动结束或还没开：接口正常、只是没东西可领，按「没有可领」算，不报故障
+        return "none", "、".join(lines)
+    return "error", "、".join(lines)
+
+
+def collect_qoder_direct_only():
+    """没装 QoderWake 的正常路径：两个导入账号各走直连领一遍，只报领没领到。
+
+    不等桌面端刷活动编号（那个编号只给 Wake 列表补漏用），不起停任何守护进程，
+    不写「自动领通道」的占位行。这就是卸载 QoderWake CN 后每天走的那条路。
+    """
+    lines = collect_qoder_accounts("")   # 空 uid = 一个都不跳过，两个账号都领
+    try:
+        inventory_qoder_accounts()
+    except Exception as e:
+        log(f"[Qoder] 导入账号读数跳过: {e}")
+    state, detail = qoder_direct_verdict(lines)
+    return {"name": "Qoder", "state": state, "detail": detail}
 
 
 QODER_APP = Path("/Applications/Qoder CN.app")
@@ -2789,9 +2849,14 @@ def main():
     started_wake = False
     items = []
     try:
-        wait_for_round()   # 放在起 QoderWake 之前：等的这几分钟不用一直占着它的守护进程
-        port, started_wake = ensure_wake()
-        items.append(collect_qoder(port, wake_cookie(port)))
+        if not wake_available():
+            # 没装 / 已卸载 QoderWake：两个导入账号各自直连领，是正常路径不是故障。
+            # 也不用等桌面端刷活动编号，那条只给 Wake 列表补漏用。
+            items.append(collect_qoder_direct_only())
+        else:
+            wait_for_round()   # 放在起 QoderWake 之前：等的这几分钟不用一直占着它的守护进程
+            port, started_wake = ensure_wake()
+            items.append(collect_qoder(port, wake_cookie(port)))
     except Exception as e:
         say = human_error(e, "Qoder")
         log(f"[Qoder] {say}（原始：{e}）")
@@ -2806,20 +2871,20 @@ def main():
         # 领取通道（QoderWake）坏了、但积分已由直连账号领齐：结论按"已领到"算，
         # 不把整家报成异常；故障本身仍写在明细里，去「今日明细」能看见该做什么。
         # 一条链坏了不许把同一家其它健康链一起报死（手册第六节）。
-        # 「今天没有可领的活动」是正常状态（那家活动结束或还没开），不算故障——只有真失败才把整家报异常
-        bad_words = ("失败", "读不到", "被拒", "没发出去", "凭据已失效", "错误")
-        direct_ok = (bool(lines)
-                     and any(("领到" in s or "今日已领" in s) for s in lines)
-                     and not any(any(w in s for w in bad_words) for s in lines))
-        if direct_ok:
-            item["state"] = "claimed" if any("领到" in s for s in lines) else "already"
-            item["detail"] = f"已由直连账号领齐（{say}）｜" + "、".join(lines)
+        # 判据只有一处：qoder_direct_verdict，正常路径和这里共用，别两处各写一套。
+        state, direct_detail = qoder_direct_verdict(lines)
+        if state in ("claimed", "already"):
+            item["state"] = state
+            item["detail"] = f"已由直连账号领齐（{say}）｜{direct_detail}"
+        elif state == "none":
+            item["state"] = "none"
+            item["detail"] = direct_detail
         elif lines:
-            item["detail"] = say + "｜直连不受影响：" + "、".join(lines)
+            item["detail"] = say + "｜直连不受影响：" + direct_detail
         items.append(item)
         # 不给 quota_known 默认 True：否则 _merge_last_numbers 会把几天前的旧余额抄回来当成"上次读数"，
         # 而现在两个导入账号各有实时行，旧数字只会让人以为余额没变（2026-11-13 买积分后看不到就是这类错觉）
-        if WAKE_BIN.exists():   # 没装 Wake 就不留这张占位行
+        if wake_available():   # 没装 Wake 就不留这张占位行
             inventory_add("qoder", "Qoder（自动领通道）", "/Applications/Qoder CN.app",
                           quota_known=False, note=f"余额读不到（{say}）",
                           state_text=short_state(say))
