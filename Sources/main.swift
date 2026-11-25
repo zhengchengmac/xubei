@@ -1176,64 +1176,13 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.tencent.workbuddy.mac": ("codebuddy", "/Applications/WorkBuddy.app"),
 ]
 
-/// 一家多行的（ZCode 双模型）把两个百分比上下堆叠画成一张图，
-/// 连 App 图标一起塞进状态按钮：菜单栏横向寸土寸金，" 95%·97%" 约 70pt，
-/// 堆叠只要 ~30pt。
-/// 注意**不能设 isTemplate**：模板图会把彩色图标糊成单色块（ZCode 的白 Z 直接消失）。
-/// 改成按当前外观选字色（浅色菜单栏黑字、深色白字），并监听系统深浅色切换重画。
-/// 图标 + 一行数字画成一张图：比「图标 + 文本标题」少掉系统在两者之间留的空，
-/// 菜单栏能窄约 10pt（2026-11-08 使用者嫌两项之间的空太宽，实测系统每项固定左右各 8pt，只能从内容里省）
-func quotaImage(text: String, icon: NSImage?, appearance: NSAppearance? = nil) -> NSImage? {
-    // 字色必须按「菜单栏当前外观」解析：以前手选白/黑，取不到外观时默认浅色 → 深色菜单栏上是黑字，
-    // 状态项刚重建的那一下就会看到黑数字（2026-11-13 使用者问「为什么有时候是黑色」）
-    let look = appearance ?? NSApp.effectiveAppearance
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-    var attrs: [NSAttributedString.Key: Any] = [.font: font]
-    look.performAsCurrentDrawingAppearance {
-        attrs[.foregroundColor] = NSColor.labelColor
-    }
-    let s = text as NSString
-    let textW = ceil(s.size(withAttributes: attrs).width)
-    guard textW > 0 else { return nil }
-    let iconS: CGFloat = icon != nil ? 16 : 0
-    let gap: CGFloat = icon != nil ? 4 : 0
-    let h: CGFloat = 16
-    let image = NSImage(size: NSSize(width: iconS + gap + textW, height: h))
-    image.lockFocus()
-    if let icon { icon.draw(in: NSRect(x: 0, y: (h - iconS) / 2, width: iconS, height: iconS)) }
-    let textH = s.size(withAttributes: attrs).height
-    s.draw(at: NSPoint(x: iconS + gap, y: (h - textH) / 2), withAttributes: attrs)
-    image.unlockFocus()
-    return image
-}
-
-func stackedQuotaImage(pcts: [Int], icon: NSImage?, appearance: NSAppearance? = nil) -> NSImage? {
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
-    var attrs: [NSAttributedString.Key: Any] = [.font: font]
-    // 菜单栏深浅用系统偏好判断，别信 App 的 effectiveAppearance：UIDesignRequiresCompatibility
-    // 下它可能固定报浅色，结果黑字画到深色菜单栏上看不见（2026-11-25 报障）。
-    attrs[.foregroundColor] = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
-        ? NSColor.white : NSColor.black
-    let texts = pcts.map { "\($0)%" as NSString }
-    guard let textW = texts.map({ $0.size(withAttributes: attrs).width }).max(),
-          textW > 0 else { return nil }
-    let lineH: CGFloat = 10.5
-    let iconS: CGFloat = icon != nil ? 16 : 0
-    let gap: CGFloat = icon != nil ? 4 : 0
-    let size = NSSize(width: ceil(iconS + gap + textW), height: lineH * 2 + 1)
-    let image = NSImage(size: size)
-    image.lockFocus()
-    if let icon {
-        icon.draw(in: NSRect(x: 0, y: (size.height - iconS) / 2, width: iconS, height: iconS))
-    }
-    let x = iconS + gap
-    for (i, t) in texts.enumerated() where i < 2 {
-        t.draw(at: NSPoint(x: x, y: size.height - lineH * CGFloat(i + 1) - 1),
-               withAttributes: attrs)
-    }
-    image.unlockFocus()
-    return image
-}
+/// 【2026-11-25 撤销，留作警示】以前把「图标 + 额度数字」合成一张 NSImage，
+/// ZCode 双模型还把两个百分比上下堆叠成两行小图，只为省菜单栏横向 10~40pt。
+/// 代价是字色得自己按外观判断：无窗口的菜单栏 App 取不到正确外观 → 白字画成黑字
+/// （2026-11-13）；`UIDesignRequiresCompatibility` 下 effectiveAppearance 固定报浅色 →
+/// 黑字画到深色菜单栏，数字整个看不见（2026-11-25 报障）。
+/// 现在额度文字一律交给系统 `NSStatusBarButton.title`（颜色永远跟着菜单栏走），
+/// 图标走 `button.image`，两者同属一个按钮由系统排间距。**不许再把任何文字画进图里。**
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem?
@@ -1273,10 +1222,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 只要横幅权限；用户没点允许就一条都不发
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
-        // 系统深浅色切换：堆叠图的字色是按外观画的，切了要立刻重画
-        DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(themeChanged),
-            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+        // 深浅色切换不用自己监听重画：额度文字是系统 button.title，颜色由系统跟着菜单栏走
         // 刚启动时 frontmostApplication 可能还是自己，多等两次再认
         for delay in [1.5, 5.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -1314,10 +1260,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func appActivated(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         handleActive(bundle: app?.bundleIdentifier, path: app?.bundleURL?.path)
-        refresh()
-    }
-
-    @objc func themeChanged() {
         refresh()
     }
 
@@ -1446,7 +1388,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         item.menu = menu
-        // 刚建出来的状态项还没挂进菜单栏，effectiveAppearance 会是浅色；下一拍再画一次
+        // 刚建出来的状态项还没挂进菜单栏，下一拍再刷一次（前台 App 与额度都就绪）
         DispatchQueue.main.async { [weak self] in self?.refresh() }
         return item
     }
@@ -1503,7 +1445,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    /// 一家多行的（ZCode 双模型）把两个百分比上下堆叠成两行小图省横向空间（见全局 stackedQuotaImage）
+    /// 状态项与菜单的一次完整刷新（额度文字一律走系统 button.title，见下方注释）
     func refresh() {
         snapshot = loadStatus()
         let inv = loadInventory()
@@ -1555,26 +1497,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     status?.button?.title = " —"
                     setStatusIcon(activePath)
                 } else {
-                    // 双桶套餐（ZCode 两个模型）各自有百分比：堆叠成两行小图省横向空间，
-                    // 其余照旧用文本标题
+                    // 额度文字一律交给系统 button.title：颜色永远跟着菜单栏外观走，不需要自己判深浅。
+                    // 一家多行（ZCode 双模型、Qoder 多账号）用「·」拼成一行，不再画成图——
+                    // 合成图的字色在 UIDesignRequiresCompatibility 下会拿到浅色外观，
+                    // 黑字画到深色菜单栏上就整个看不见（2026-11-25 报障）。
+                    // 图标走 button.image，与文字同属一个按钮，间距由系统排。
                     let pcts = rows.compactMap { percent($0) }
                     if pcts.count == rows.count {
-                        if pcts.count == 2,
-                           let img = stackedQuotaImage(
-                               pcts: pcts,
-                               icon: appIcon(activePath ?? rows.first?.app ?? ""),
-                               appearance: status?.button?.effectiveAppearance) {
-                            // 双行只能画图（NSStatusBarButton 的 title 不支持两行）
-                            status?.button?.title = ""
-                            status?.button?.image = img
-                        } else {
-                            // 单行必须交给系统画文字：合成图里的字色在
-                            // UIDesignRequiresCompatibility 下会跟菜单栏外观对不上（实际深色却拿到
-                            // 浅色外观 → 黑字画在深色菜单栏上，数字看不见，2026-11-25 报障）。
-                            // button.title 的颜色永远由系统跟着菜单栏走。
-                            status?.button?.title = " " + pcts.map { "\($0)%" }.joined(separator: "·")
-                            setStatusIcon(activePath ?? rows.first?.app)
-                        }
+                        status?.button?.title = " " + pcts.map { "\($0)%" }.joined(separator: "·")
+                        setStatusIcon(activePath ?? rows.first?.app)
                     } else if let remaining = rows.first?.remaining {
                         status?.button?.title = " \(fmtAmount(remaining))\(rows.first?.unit ?? "")"
                         setStatusIcon(activePath ?? rows.first?.app)
@@ -2013,12 +1944,13 @@ if CommandLine.arguments.contains("--render-rows") {
     save(AppBarRow(app: demo, width: w), "demo-low")
     demo.remaining = 30; demo.used = 970; demo.name = "示例·剩3%"
     save(AppBarRow(app: demo, width: w), "demo-critical")
-    // 菜单栏堆叠双百分比的样子（ZCode 双模型在用）
-    if let img = stackedQuotaImage(pcts: [76, 69], icon: appIcon("/Applications/ZCode.app")) {
-        let iv = NSImageView(frame: NSRect(x: 0, y: 0, width: max(img.size.width, 70), height: 22))
-        iv.image = img
-        save(iv, "menubar-stacked")
-    }
+    // 菜单栏额度文字的样子：系统 button.title 渲染，这里只是自检用的近似预览，
+    // 核对「多家用·拼接」时文案会不会过长、有没有被截断
+    let quotaPreview = NSTextField(labelWithString: " 76%·69%")
+    quotaPreview.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+    quotaPreview.textColor = NSColor.labelColor
+    quotaPreview.sizeToFit()
+    save(quotaPreview, "menubar-title")
     exit(0)
 }
 

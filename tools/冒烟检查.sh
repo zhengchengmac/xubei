@@ -77,6 +77,17 @@ else
   bad "无 QoderWake 的直连正常路径或凭据自维护缺失"
 fi
 
+# ⑥ 菜单栏额度文字一律交给系统 button.title，不许再把文字画进合成图
+#    （合成图的字色在 UIDesignRequiresCompatibility 下会拿到浅色外观，黑字画到深色菜单栏上看不见）
+if ! grep -q "func quotaImage(" Sources/main.swift && \
+   ! grep -q "func stackedQuotaImage(" Sources/main.swift && \
+   ! grep -qE "= (quotaImage|stackedQuotaImage)\(" Sources/main.swift && \
+   grep -Fq 'status?.button?.title = " "' Sources/main.swift; then
+  ok "额度文字统一走系统 button.title，无画字成图的旧逻辑"
+else
+  bad "额度显示仍有画字成图的旧逻辑，或 button.title 缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
