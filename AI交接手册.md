@@ -35,13 +35,6 @@
 
 ## 变更记录
 
-### 2026-11-25 额度数字彻底不画成图，统一走系统文字
-
-- **使用者问「为什么额度数字要画成图不能直接用数字」**：查下来只剩 ZCode 双模型一处还在画（两个百分比上下堆叠成两行小图），理由是 `NSStatusBarButton.title` 不支持两行、想省横向 10~40pt。
-- **判断：理由不成立**。画字成图必须自己判字色，两次报障（11-13 白字变黑、11-25 黑字画到深色菜单栏看不见）都是它；`AppleInterfaceStyle` 补丁也挡不住深浅自动切换。而且同一份额度存在「系统文字 / 合成图 / 堆叠图」三套渲染，违反「一个功能只有一个入口」。
-- **改动**：`refresh()` 里所有额度输出统一为 `button.title`（多行用「·」拼接），图标仍走 `button.image`；删掉 `quotaImage()` / `stackedQuotaImage()`、深浅切换监听与 `themeChanged`；`--render-rows` 的堆叠预览换成文字预览。冒烟加静态闸门 ⑥，禁止再把文字画进图。
-- **代价**：菜单栏比堆叠图宽约 40pt，换取字色永远跟系统走、深浅切换无需重画。可读性优先于省空间。
-
 ### 2026-11-25 卸载 QoderWake CN（已执行）+ 凭据自维护 + 菜单栏数字修复
 
 - **背景**：使用者问「QoderWake CN 卸载了，有没有办法不影响两个账号积分的领取」。核实后答案是「本来就不影响」，但代码里还有几处会误导 / 残留的地方，一并修完。
@@ -55,7 +48,7 @@
   - Swift 前台 Qoder 余额改用 `qoderPrimary()` 这个同一入口选行，卸载后不会显示成「 —」；刷新档位按有没有 `qoder` 主行自适应 120 / 15 秒。
 - **已执行卸载（2026-11-25，使用者明确要求不回滚）**：先停三个 QoderWake 进程，再 `rm -rf /Applications/QoderWake CN.app`（343M）与 `~/.qoderwake-cn`（3.7G），`wake_available()` 随之为假。Qoder CN 桌面端、续杯、`~/.qoder-cn` 都没动。
 - **凭据自维护**：`maintain_qoder_credentials()` / `qoder_token_refresh()`。桌面端当前登录的账号**只从 `auth.v1.dat` 同步**（拿它的 refreshToken 去刷会把它踢下线）；其余账号调 `POST /api/v1/deviceToken/refresh`（`drt-` 设备令牌 → 新的 `dt-` / `drt-`，约 30 天，refresh 到 2027-11）。临近到期 10 天内才动、每账号 24 小时最多一次（`.qoder-refresh.json` 节流、0600、不进 git）。认不出桌面端账号时一律不刷，宁可晚一轮。
-- **显示修复（「积分看不到」）**：额度文字**一律**不再画进图片（`UIDesignRequiresCompatibility` 下 `button.effectiveAppearance` 可能报浅色 → 黑字画到深色菜单栏），统一改用 `button.title`；ZCode 双模型也改成一行 `76%·69%` 文字，删掉堆叠图与按外观选字色的整套逻辑（详见下一条）。
+- **显示修复（「积分看不到」）**：单行额度不再画进图片（`UIDesignRequiresCompatibility` 下 `button.effectiveAppearance` 可能报浅色 → 黑字画到深色菜单栏），改用 `button.title`；ZCode 双行仍画图，颜色改用 `AppleInterfaceStyle` 判断。
 - **验证**：实跑一轮两账号都「今日已领」且无故障文案、盘查只剩两行实时数；2775 用 refreshToken 续到 2026-12-25 并验证新令牌可读余额；2770 走桌面端登录文件同步成功（钥匙串无弹窗卡顿）；`swiftc -typecheck`、`py_compile`、冒烟全过。
 - **边界**：桌面端账号的新鲜度取决于 Qoder 自己续期——使用者长期不开 Qoder 时，续杯会同步不到新令牌，届时打开一次 Qoder 即可（不是「重导凭据」）。另一账号只要 `drt-` 未过期（到 2027-11）就能一直自动续。
 
