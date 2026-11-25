@@ -35,6 +35,14 @@
 
 ## 变更记录
 
+### 2026-11-25 菜单栏额度：自绘彻底放弃，改系统文字 + 只显示最紧张的一个
+
+- **经过**：12:22 使用者要求「回滚，要图片，省空间」，回滚后 12:27 又报「也是看不见」。实测本机 `AppleInterfaceStyle` **未设**（系统外观偏好浅色）、`AppleInterfaceStyleSwitchesAutomatically=1`，但菜单栏实际是**黑色**（macOS 27 菜单栏自动样式跟壁纸走）→ 按 `AppleInterfaceStyle` 判断画出黑字，黑底看不见。
+- **定性**：自绘三条路都试过了（手选黑白 / `labelColor`+`effectiveAppearance` / `AppleInterfaceStyle`），**没有任何公开 API 能拿到菜单栏真实底色**；`UIDesignRequiresCompatibility` 还把 App 外观锁死成浅色。只有系统 `button.title` 是按真实底色渲染的。
+- **改动**：`refresh()` 所有额度输出统一 `button.title`；ZCode 双模型取 `pcts.min()`（最紧张的那个）显示 `N%`，菜单「额度」区两个模型仍各一行；删 `quotaImage()` / `stackedQuotaImage()` / 主题切换监听 / `themeChanged`；`--render-rows` 的堆叠预览换成文字预览；冒烟新增闸门 ⑥。
+- **代价**：ZCode 从堆叠图 ~30pt 变为 `100%` 文字 ~42pt（宽约 12pt），换 100% 可见。
+- **未做**：ZCode 没有全局「当前模型」状态（`~/.zcode/v2/setting.json` 无此键，日志显示 GLM-5.3-Flash 与 GLM-5.4 交替使用），所以用「更紧张的」代替「当前的」。
+
 ### 2026-11-25 卸载 QoderWake CN（已执行）+ 凭据自维护 + 菜单栏数字修复
 
 - **背景**：使用者问「QoderWake CN 卸载了，有没有办法不影响两个账号积分的领取」。核实后答案是「本来就不影响」，但代码里还有几处会误导 / 残留的地方，一并修完。
@@ -48,7 +56,7 @@
   - Swift 前台 Qoder 余额改用 `qoderPrimary()` 这个同一入口选行，卸载后不会显示成「 —」；刷新档位按有没有 `qoder` 主行自适应 120 / 15 秒。
 - **已执行卸载（2026-11-25，使用者明确要求不回滚）**：先停三个 QoderWake 进程，再 `rm -rf /Applications/QoderWake CN.app`（343M）与 `~/.qoderwake-cn`（3.7G），`wake_available()` 随之为假。Qoder CN 桌面端、续杯、`~/.qoder-cn` 都没动。
 - **凭据自维护**：`maintain_qoder_credentials()` / `qoder_token_refresh()`。桌面端当前登录的账号**只从 `auth.v1.dat` 同步**（拿它的 refreshToken 去刷会把它踢下线）；其余账号调 `POST /api/v1/deviceToken/refresh`（`drt-` 设备令牌 → 新的 `dt-` / `drt-`，约 30 天，refresh 到 2027-11）。临近到期 10 天内才动、每账号 24 小时最多一次（`.qoder-refresh.json` 节流、0600、不进 git）。认不出桌面端账号时一律不刷，宁可晚一轮。
-- **显示修复（「积分看不到」）**：单行额度不再画进图片（`UIDesignRequiresCompatibility` 下 `button.effectiveAppearance` 可能报浅色 → 黑字画到深色菜单栏），改用 `button.title`；ZCode 双行仍画图，颜色改用 `AppleInterfaceStyle` 判断。
+- **显示修复（「积分看不到」）**：额度**一律**不画进图片（自绘读不到菜单栏真实底色），统一用 `button.title`；ZCode 双模型只显示最紧张的那个百分比（`pcts.min()`），不再堆叠成图。详见下一条。
 - **验证**：实跑一轮两账号都「今日已领」且无故障文案、盘查只剩两行实时数；2775 用 refreshToken 续到 2026-12-25 并验证新令牌可读余额；2770 走桌面端登录文件同步成功（钥匙串无弹窗卡顿）；`swiftc -typecheck`、`py_compile`、冒烟全过。
 - **边界**：桌面端账号的新鲜度取决于 Qoder 自己续期——使用者长期不开 Qoder 时，续杯会同步不到新令牌，届时打开一次 Qoder 即可（不是「重导凭据」）。另一账号只要 `drt-` 未过期（到 2027-11）就能一直自动续。
 

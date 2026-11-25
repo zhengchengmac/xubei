@@ -77,6 +77,18 @@ else
   bad "无 QoderWake 的直连正常路径或凭据自维护缺失"
 fi
 
+# ⑥ 菜单栏额度一律交给系统 button.title，不许自绘（自绘拿不到菜单栏真实底色：
+#    系统偏好可能是浅色、菜单栏却是黑色，画出来就是黑字黑底看不见，2026-11-25 两次报障）
+if ! grep -q "func quotaImage(" Sources/main.swift && \
+   ! grep -q "func stackedQuotaImage(" Sources/main.swift && \
+   ! grep -qE "= (quotaImage|stackedQuotaImage)\(" Sources/main.swift && \
+   ! grep -q "AppleInterfaceThemeChangedNotification" Sources/main.swift && \
+   grep -Fq 'status?.button?.title = " ' Sources/main.swift; then
+  ok "额度统一走系统 button.title，无自绘字色的旧逻辑"
+else
+  bad "额度仍有自绘逻辑，或 button.title 缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
