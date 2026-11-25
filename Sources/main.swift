@@ -802,6 +802,14 @@ final class ActivityRow: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        // 图标列要和系统菜单项（详情/操作/关于）共用同一列，否则自绘行的字会往右偏一格
+        let cfg = NSImage.SymbolConfiguration(paletteColors: [.labelColor])
+            .applying(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
+        if let icon = NSImage(systemSymbolName: "gift", accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg) {
+            icon.draw(in: NSRect(x: GRID_ICON_X, y: (bounds.height - 16) / 2, width: 16, height: 16))
+        }
+
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.menuFont(ofSize: 0),
             .foregroundColor: NSColor.labelColor,
@@ -1443,6 +1451,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    /// 挂子菜单的菜单项（详情/操作）。必须带图标：系统菜单项没图标时标题画在左边，
+    /// 有图标才落在 42pt 的标题列上，自绘行（活动、额度）才不会跟它错位。
+    func host(_ title: String, symbol: String, submenu: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let icon = base.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)) ?? base
+            icon.isTemplate = true
+            item.image = icon
+            if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
+        }
+        item.isEnabled = true
+        item.submenu = submenu
+        return item
+    }
+
     /// 一家多行的（ZCode 双模型）把两个百分比上下堆叠成两行小图省横向空间（见全局 stackedQuotaImage）
     func refresh() {
         snapshot = loadStatus()
@@ -1672,10 +1696,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         detailRoot.addItem(todayItem)
 
         if detailRoot.numberOfItems > 0 {
-            let detailHost = NSMenuItem(title: "详情", action: nil, keyEquivalent: "")
-            detailHost.isEnabled = true
-            detailHost.submenu = detailRoot
-            menu.addItem(detailHost)
+            menu.addItem(host("详情", symbol: "list.bullet", submenu: detailRoot))
         }
 
         // 「活动」：有活动才出现，标题带条数；每一条点一下就开浏览器看活动页。
@@ -1746,10 +1767,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         actionRoot.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
 
-        let actionHost = NSMenuItem(title: "操作", action: nil, keyEquivalent: "")
-        actionHost.isEnabled = true
-        actionHost.submenu = actionRoot
-        menu.addItem(actionHost)
+        menu.addItem(host("操作", symbol: "bolt", submenu: actionRoot))
 
         menu.addItem(.separator())
         menu.addItem(action("关于 续杯", #selector(about), symbol: "info.circle"))

@@ -2496,6 +2496,9 @@ def scan_campaigns():
             state = {}
     pages = state.setdefault("pages", {})
     items = state.setdefault("items", [])
+    # 每个页面"这次抓到的文案"：用来判断某条活动是不是已经从页面上撤掉了。
+    # 只追加不删除的话，页面换活动后旧标题会一直挂在菜单里（2026-11-25 Qoduck 那条就是）。
+    current = state.setdefault("current", {})
     known = {i.get("text") for i in items}
     now = datetime.now()
     for source, url in WATCH_PAGES:
@@ -2504,6 +2507,10 @@ def scan_campaigns():
         except Exception as e:
             log(f"[活动] {source} 抓取跳过（{e}）")
             continue
+        # 抓成功才更新；抓失败保持上次的结果，别把网络问题当成"活动都撤了"
+        live = [l for l in lines if "已结束" not in l]
+        if live:
+            current[url] = live
         hashes = pages.get(url)
         fresh = 0
         for line in lines:
@@ -2524,7 +2531,13 @@ def scan_campaigns():
             log(f"[活动] {source} 发现 {fresh} 条新内容")
     cutoff = f"{(now - timedelta(days=30)):%Y-%m-%d %H:%M}"
     items[:] = [i for i in items if i.get("found_at", "") >= cutoff]
-    _write_atomic(WATCH_FILE, json.dumps({"pages": pages, "items": items},
+    # 页面上已经挂着不着的活动：不再列出来（哈希还留在 pages 里，重新上架也不会当成新活动刷屏）
+    items[:] = [i for i in items
+                if i.get("text") in set(current.get(i.get("url") or "", []))
+                or (i.get("url") or "") not in current]
+    # 早年入库的「【已结束】…」标题也一并清掉，别指望展示层永远记得过滤
+    items[:] = [i for i in items if "已结束" not in i.get("text", "")]
+    _write_atomic(WATCH_FILE, json.dumps({"pages": pages, "items": items, "current": current},
                                          ensure_ascii=False, indent=1))
     return items
 
