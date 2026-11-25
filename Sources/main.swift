@@ -1208,12 +1208,12 @@ func quotaImage(text: String, icon: NSImage?, appearance: NSAppearance? = nil) -
 }
 
 func stackedQuotaImage(pcts: [Int], icon: NSImage?, appearance: NSAppearance? = nil) -> NSImage? {
-    let look = appearance ?? NSApp.effectiveAppearance
     let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
     var attrs: [NSAttributedString.Key: Any] = [.font: font]
-    look.performAsCurrentDrawingAppearance {
-        attrs[.foregroundColor] = NSColor.labelColor
-    }
+    // 菜单栏深浅用系统偏好判断，别信 App 的 effectiveAppearance：UIDesignRequiresCompatibility
+    // 下它可能固定报浅色，结果黑字画到深色菜单栏上看不见（2026-11-25 报障）。
+    attrs[.foregroundColor] = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        ? NSColor.white : NSColor.black
     let texts = pcts.map { "\($0)%" as NSString }
     guard let textW = texts.map({ $0.size(withAttributes: attrs).width }).max(),
           textW > 0 else { return nil }
@@ -1564,25 +1564,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                pcts: pcts,
                                icon: appIcon(activePath ?? rows.first?.app ?? ""),
                                appearance: status?.button?.effectiveAppearance) {
-                            status?.button?.title = ""
-                            status?.button?.image = img
-                        } else if let img = quotaImage(
-                            text: pcts.map { "\($0)%" }.joined(separator: "·"),
-                            icon: appIcon(activePath ?? rows.first?.app ?? ""),
-                            appearance: status?.button?.effectiveAppearance) {
+                            // 双行只能画图（NSStatusBarButton 的 title 不支持两行）
                             status?.button?.title = ""
                             status?.button?.image = img
                         } else {
+                            // 单行必须交给系统画文字：合成图里的字色在
+                            // UIDesignRequiresCompatibility 下会跟菜单栏外观对不上（实际深色却拿到
+                            // 浅色外观 → 黑字画在深色菜单栏上，数字看不见，2026-11-25 报障）。
+                            // button.title 的颜色永远由系统跟着菜单栏走。
                             status?.button?.title = " " + pcts.map { "\($0)%" }.joined(separator: "·")
                             setStatusIcon(activePath ?? rows.first?.app)
                         }
-                    } else if let remaining = rows.first?.remaining,
-                              let img = quotaImage(
-                                text: "\(fmtAmount(remaining))\(rows.first?.unit ?? "")",
-                                icon: appIcon(activePath ?? rows.first?.app ?? ""),
-                                appearance: status?.button?.effectiveAppearance) {
-                        status?.button?.title = ""
-                        status?.button?.image = img
+                    } else if let remaining = rows.first?.remaining {
+                        status?.button?.title = " \(fmtAmount(remaining))\(rows.first?.unit ?? "")"
+                        setStatusIcon(activePath ?? rows.first?.app)
                     } else {
                         status?.button?.title = " —"
                         setStatusIcon(activePath ?? rows.first?.app)

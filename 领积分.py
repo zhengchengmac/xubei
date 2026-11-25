@@ -254,6 +254,7 @@ QODER_KEYCHAIN = "Qoder CN App Safe Storage"
 QODER_OPENAPI = "https://openapi.qoder.com.cn"
 QODER_STORE = BASE_DIR / ".qoder-accounts.json"
 QODER_WAKE_UID = BASE_DIR / ".qoder-wake-uid"   # Wake 通道当前是哪个账号（它掉线时直连要替它记台账）
+QODER_REFRESH_LOG = BASE_DIR / ".qoder-refresh.json"  # 账号续期节流：uid → 上次动作时间（0600，不进 git）
 
 
 def wake_port():
@@ -522,14 +523,15 @@ def qoder_desktop_account():
     return None
 
 
-def qoder_desktop_credential():
+def qoder_desktop_credential(timeout=180):
     """解桌面端登录文件 auth.v1.dat：Electron safeStorage（v10 + AES-128-CBC），
     密钥 = PBKDF2(钥匙串 "Qoder CN App Safe Storage", 'saltysalt', 1003, 16)。
-    读钥匙串会弹系统授权窗，所以只在显式导入时调用，定时任务里不碰。"""
+    读钥匙串可能弹系统授权窗：显式导入时给足 180 秒；后台同步用短超时（没授权就跳过，
+    绝不把定时任务卡住）。"""
     if not QODER_AUTH_DAT.exists():
         raise RuntimeError("没找到 Qoder 桌面端的登录文件 auth.v1.dat，打开一次 Qoder 登录")
     p = subprocess.run(["security", "find-generic-password", "-w", "-s", QODER_KEYCHAIN],
-                       capture_output=True, text=True, timeout=180)
+                       capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         raise RuntimeError("读不到钥匙串里的 Qoder 口令（授权被拒？再导入一次并点「始终允许」）")
     key = hashlib.pbkdf2_hmac("sha1", p.stdout.strip().encode(), b"saltysalt", 1003, 16)
@@ -556,6 +558,131 @@ def qoder_accounts_load():
     except (OSError, ValueError):
         return []
     return rows if isinstance(rows, list) else []
+
+
+# ---------------------------------------------------------------- Qoder 凭据自维护
+# 2026-11-25 起续杯自己续期，不再需要每月双击导入：
+#   - 桌面端当前登录的账号：只从 auth.v1.dat 同步（桌面端自己会续期；拿它的 refreshToken
+#     去刷会把桌面端那条链轮换掉、把使用者踢下线）；
+#   - 其它导入账号：用 drt- 设备刷新令牌调 /api/v1/deviceToken/refresh 换新（不碰桌面端）。
+# 只有临近到期（默认 10 天内）才动，且每个账号 24 小时最多一次。
+
+def qoder_token_refresh(refresh_token):
+    """用 drt- 设备刷新令牌换一对新的 dt-/drt-（新令牌约 30 天，refresh 约一年）。"""
+    if not refresh_token:
+        raise RuntimeError("账号表里没有 refreshToken")
+    _, _, resp = http(f"{QODER_OPENAPI}/api/v1/deviceToken/refresh", method="POST",
+                      body={"refresh_token": refresh_token},
+                      headers={"Accept": "application/json", "Content-Type": "application/json",
+                               "User-Agent": "Qoder", "Cosy-ClientType": "10"})
+    if not isinstance(resp, dict) or not (resp.get("device_token") and resp.get("refresh_token")):
+        raise RuntimeError("刷新接口没返回新令牌")
+    return resp
+
+
+def _qoder_days_left(iso):
+    try:
+        dt = datetime.fromisoformat(str(iso or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (dt - datetime.now(timezone.utc)).total_seconds() / 86400
+    except ValueError:
+        return None
+
+
+def _qoder_refresh_state():
+    try:
+        d = json.loads(QODER_REFRESH_LOG.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _qoder_refresh_mark(uid):
+    st = _qoder_refresh_state()
+    st[uid] = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    try:
+        _write_atomic(QODER_REFRESH_LOG, json.dumps(st, ensure_ascii=False, indent=1))
+        QODER_REFRESH_LOG.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _qoder_throttled(uid, hours=24):
+    last = _qoder_refresh_state().get(uid)
+    if not last:
+        return False
+    try:
+        then = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - then).total_seconds() < hours * 3600
+    except ValueError:
+        return False
+
+
+def maintain_qoder_credentials(min_days=10, desktop_timeout=8):
+    """续杯自己维护导入账号的登录态，不再要人工重导。返回人话清单（写日志用）。
+
+    桌面端账号读不到登录文件时**不刷新**它——宁可这条晚点续，也不能把使用者踢下线。
+    任何一步失败都不抛异常：本轮照常用旧凭据领取，下一轮再试。
+    """
+    rows = qoder_accounts_load()
+    if not rows:
+        return []
+    desktop_uid = (qoder_desktop_account() or {}).get("uid") or ""
+    notes, changed = [], False
+    for a in rows:
+        uid = a.get("uid") or ""
+        if not uid:
+            continue
+        left = _qoder_days_left(a.get("expiresAt"))
+        if left is not None and left > min_days:
+            continue
+        if _qoder_throttled(uid):
+            continue
+        name = _qoder_name_of(uid)
+        if uid == desktop_uid:
+            try:
+                c = qoder_desktop_credential(timeout=desktop_timeout)
+            except Exception as e:
+                notes.append(f"{name} 桌面端登录文件读不到（{human_error(e, 'Qoder')}），这轮先不续")
+                continue
+            if c.get("uid") != uid:
+                continue
+            if c.get("token") == a.get("token") and c.get("expiresAt") == a.get("expiresAt"):
+                _qoder_refresh_mark(uid)
+                continue
+            a["token"] = c["token"]
+            a["refreshToken"] = c.get("refreshToken") or a.get("refreshToken") or ""
+            a["expiresAt"] = c.get("expiresAt") or a.get("expiresAt") or ""
+            a["phoneTail"] = c.get("phoneTail") or a.get("phoneTail") or ""
+            a["snapshot"] = c.get("snapshot") or a.get("snapshot") or ""
+            a["snapshotAt"] = c.get("snapshotAt") or a.get("snapshotAt") or ""
+            notes.append(f"{name} 已从桌面端同步（到 {str(a.get('expiresAt'))[:10]}）")
+            changed = True
+            _qoder_refresh_mark(uid)
+            continue
+        if not desktop_uid:
+            # 认不出桌面端正在用哪个账号时，绝不去刷任何 refreshToken，免得误踢
+            notes.append(f"{name} 桌面端账号未知，这轮先不续期")
+            continue
+        try:
+            d = qoder_token_refresh(a.get("refreshToken") or "")
+        except Exception as e:
+            notes.append(f"{name} 续期失败（{human_error(e, 'Qoder')}），这轮先用旧凭据")
+            continue
+        a["token"] = d["device_token"]
+        a["refreshToken"] = d["refresh_token"]
+        a["expiresAt"] = d.get("expires_at") or a.get("expiresAt") or ""
+        a["refreshExpiresAt"] = d.get("refresh_token_expires_at") or ""
+        notes.append(f"{name} 已续期到 {str(a.get('expiresAt'))[:10]}")
+        changed = True
+        _qoder_refresh_mark(uid)
+    if changed:
+        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
+        QODER_STORE.chmod(0o600)
+    return notes
 
 
 def import_qoder_desktop():
@@ -777,6 +904,11 @@ def _wake_uid():
 def inventory_qoder_accounts(wake_id=""):
     """导入过的桌面端账号各一行，额度直连接口实时读（不再用日志里的上次读数）。
     桌面端就在「自动领」那个账号上时不出第二行；在另一个账号但还没导入，才占一行告诉你怎么导。"""
+    try:
+        for line in maintain_qoder_credentials():
+            log(f"[Qoder] {line}")
+    except Exception as e:
+        log(f"[Qoder] 凭据续期跳过: {e}")
     active = qoder_desktop_account()
     rows = [a for a in qoder_accounts_load() if a.get("uid") and a["uid"] != wake_id]
     if not rows:
@@ -2749,10 +2881,12 @@ def _merge_last_numbers(new, old):
 
 
 def credentials_health():
-    """只读能确切知道到期的凭据，提前提醒「哪天要重新导入」。
-    只报 Qoder 导入账号：它约一个月过期、本项目不自动刷 refreshToken，到期必须人工重新导入。
+    """只读能确切知道到期的凭据，提前提醒。
+    只报 Qoder 导入账号（约一个月过期）。**2026-11-25 起自动续期**（maintain_qoder_credentials）：
+    桌面端账号从登录文件同步，其余账号走 deviceToken/refresh，正常不需要人工重导；
+    只有桌面端登录文件读不到（钥匙串没授权）或 refreshToken 也作废时，才提示一次人工动作。
     MiniMax / Kimi 的短时效 access token 由客户端自动续期，CodeBuddy 由脚本自动续期，
-    拿它们的到期时间做提醒会变成误报，所以一律不预测。返回里不含任何 token。"""
+    拿它们的到期时间做提醒会变成误报，所以一律不预测。函数只读 expiresAt，返回值不含任何 token。"""
     out = []
     try:
         accounts = qoder_accounts_load()
@@ -2770,7 +2904,7 @@ def credentials_health():
         label = a.get("phoneTail") or (a.get("name") or "账号")[:12]
         out.append({"name": f"Qoder（{label}）", "expires_at": dt.isoformat(),
                     "days": round(days, 1),
-                    "hint": "重新双击「导入桌面端Qoder账号.command」"})
+                    "hint": "续杯会自动续期；长期没续上就在 Qoder 桌面端登录该账号一次"})
     return out
 
 

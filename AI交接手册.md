@@ -35,7 +35,7 @@
 
 ## 变更记录
 
-### 2026-11-25 卸载 QoderWake CN 也不影响两个账号领分（先把路修干净，暂不卸载）
+### 2026-11-25 卸载 QoderWake CN（已执行）+ 凭据自维护 + 菜单栏数字修复
 
 - **背景**：使用者问「QoderWake CN 卸载了，有没有办法不影响两个账号积分的领取」。核实后答案是「本来就不影响」，但代码里还有几处会误导 / 残留的地方，一并修完。
 - **账号**：`.qoder-accounts.json` 两个账号（2770 / 2775），`.qoder-wake-uid` 指向的正是 2775 —— **Wake 绑的就是两个账号之一，不是第三个**，卸载不会丢账号。
@@ -46,8 +46,11 @@
   - `_wake_uid()` 在无 Wake 时返回空，不再往台账写已退役通道的 `balance` 僵尸行；`inventory_qoder()` 无 Wake 时直接读直连、不起守护进程、不留占位行。
   - `human_error()` 的 Qoder 401 提示改成「Qoder 桌面端登录 + 重新导入」，不再指向可能已卸载的 QoderWake CN。
   - Swift 前台 Qoder 余额改用 `qoderPrimary()` 这个同一入口选行，卸载后不会显示成「 —」；刷新档位按有没有 `qoder` 主行自适应 120 / 15 秒。
-- **验证**：`XUPEI_NO_WAKE=1` 模拟卸载（不动真 Wake、不落盘），两账号都返回「今日已领」、盘查两行、台账无僵尸行；`swiftc -typecheck`、`py_compile`、冒烟全过；App 重打包。
-- **边界**：**没有真的卸载 QoderWake CN**（不可逆操作，使用者此前定的是暂不动）。真卸载后唯一长期差异是 2775 这个账号不再由 Wake 维护登录态，改用导入凭据，约一个月到期需重新导入——`credentials_health()` 会提前提醒。
+- **已执行卸载（2026-11-25，使用者明确要求不回滚）**：先停三个 QoderWake 进程，再 `rm -rf /Applications/QoderWake CN.app`（343M）与 `~/.qoderwake-cn`（3.7G），`wake_available()` 随之为假。Qoder CN 桌面端、续杯、`~/.qoder-cn` 都没动。
+- **凭据自维护**：`maintain_qoder_credentials()` / `qoder_token_refresh()`。桌面端当前登录的账号**只从 `auth.v1.dat` 同步**（拿它的 refreshToken 去刷会把它踢下线）；其余账号调 `POST /api/v1/deviceToken/refresh`（`drt-` 设备令牌 → 新的 `dt-` / `drt-`，约 30 天，refresh 到 2027-11）。临近到期 10 天内才动、每账号 24 小时最多一次（`.qoder-refresh.json` 节流、0600、不进 git）。认不出桌面端账号时一律不刷，宁可晚一轮。
+- **显示修复（「积分看不到」）**：单行额度不再画进图片（`UIDesignRequiresCompatibility` 下 `button.effectiveAppearance` 可能报浅色 → 黑字画到深色菜单栏），改用 `button.title`；ZCode 双行仍画图，颜色改用 `AppleInterfaceStyle` 判断。
+- **验证**：实跑一轮两账号都「今日已领」且无故障文案、盘查只剩两行实时数；2775 用 refreshToken 续到 2026-12-25 并验证新令牌可读余额；2770 走桌面端登录文件同步成功（钥匙串无弹窗卡顿）；`swiftc -typecheck`、`py_compile`、冒烟全过。
+- **边界**：桌面端账号的新鲜度取决于 Qoder 自己续期——使用者长期不开 Qoder 时，续杯会同步不到新令牌，届时打开一次 Qoder 即可（不是「重导凭据」）。另一账号只要 `drt-` 未过期（到 2027-11）就能一直自动续。
 
 ### 2026-11-25 卸载 CodeBuddy CN：凭据改为自持
 

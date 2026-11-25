@@ -65,14 +65,16 @@ if [ -f com.eric.agent-points.plist ]; then
   plutil -lint com.eric.agent-points.plist >/dev/null 2>&1 && ok "LaunchAgent plist 合法" || bad "LaunchAgent plist 不合法"
 fi
 
-# ⑤ 没装 QoderWake 时 Qoder 仍走直连正常路径（卸载 QoderWake CN 不影响两个账号领取）
+# ⑤ 没装 QoderWake 时 Qoder 仍走直连正常路径；凭据能自己续期
 if grep -q "def wake_available" 领积分.py && \
    grep -q "def collect_qoder_direct_only" 领积分.py && \
    grep -q "def qoder_direct_verdict" 领积分.py && \
+   grep -q "def maintain_qoder_credentials" 领积分.py && \
+   grep -q "def qoder_token_refresh" 领积分.py && \
    grep -q "if not wake_available():" 领积分.py; then
-  ok "无 QoderWake 的直连正常路径在"
+  ok "无 QoderWake 的直连正常路径在，Qoder 凭据自维护在"
 else
-  bad "无 QoderWake 的直连正常路径缺失"
+  bad "无 QoderWake 的直连正常路径或凭据自维护缺失"
 fi
 
 if [ "$FAIL" -eq 0 ]; then

@@ -18,4 +18,5 @@ build/
 .codebuddy-dead
 .qoder-accounts.json
 .qoder-wake-uid
+.qoder-refresh.json
 .zcode-key
