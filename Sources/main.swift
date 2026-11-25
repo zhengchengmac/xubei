@@ -787,6 +787,49 @@ final class SectionRow: NSView {
     }
 }
 
+/// 「活动 ▸」这一行：右边对齐一个蓝色药丸徽标，条数不再和中文挤成一串。
+/// 数字和文字同字号同颜色时看着像两个句子拼在一起（2026-11-25 使用者提出），单独做成徽标才有层次。
+final class ActivityRow: NSView {
+    private let title: String
+    private let count: Int
+
+    init(title: String, count: Int, width: CGFloat) {
+        self.title = title
+        self.count = count
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 24))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.menuFont(ofSize: 0),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let titleSize = (title as NSString).size(withAttributes: titleAttrs)
+        (title as NSString).draw(at: NSPoint(x: GRID_TEXT_X,
+                                             y: (bounds.height - titleSize.height) / 2),
+                                 withAttributes: titleAttrs)
+
+        let badgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        let text = "\(count)"
+        let textSize = (text as NSString).size(withAttributes: badgeAttrs)
+        let h: CGFloat = 16
+        let w = max(h, ceil(textSize.width) + 10)
+        // 右边留出箭头的位置：菜单给带子菜单的行自己画「›」，别和它叠在一起
+        let badge = NSRect(x: bounds.width - GRID_RIGHT - 14 - w,
+                           y: (bounds.height - h) / 2, width: w, height: h)
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: badge, xRadius: h / 2, yRadius: h / 2).fill()
+        (text as NSString).draw(at: NSPoint(x: badge.midX - textSize.width / 2,
+                                            y: badge.midY - textSize.height / 2),
+                                withAttributes: badgeAttrs)
+    }
+}
+
 /// 渐变分段进度条
 final class ProgressBarView: NSView {
     private let segments: [(Double, NSColor, NSColor)]
@@ -1657,6 +1700,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 campMenu.addItem(row)
             }
             let host = NSMenuItem(title: "活动 \(campItems.count)", action: nil, keyEquivalent: "")
+            // 数字做成右侧药丸徽标（自绘行）：和标题同字号挤在一起时看着突兀
+            host.view = ActivityRow(title: "活动", count: campItems.count, width: rowW)
             host.isEnabled = true
             host.submenu = campMenu
             host.toolTip = "共 \(campItems.count) 条，点开选一条用浏览器看详情"
@@ -1904,6 +1949,7 @@ if CommandLine.arguments.contains("--render-rows") {
                          hasDetail: !detailTexts.isEmpty)
     save(HeaderRow(head: head, sub: sub, width: w), "header")
     save(SectionRow(title: "额度", legend: true, width: w), "section-quota")
+    save(ActivityRow(title: "活动", count: max(1, campaignItems(campaigns).count), width: w), "activity")
     // 和 rebuildMenu 用同一份到期小字（menuRow），渲染出来的才是菜单里真实那一行
     let expiryByKey = expiriesByKey(upcomingExpiries(loadLedger(), now: now))
     for a in activeApps {
