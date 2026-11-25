@@ -694,7 +694,16 @@ func menuRowWidth(apps: [InvApp], deadCount: Int, hasDetail: Bool) -> CGFloat {
     return min(max(ceil(widest), MENU_MIN_W), MENU_MAX_W)
 }
 
-/// 菜单头：粗体结论 + 一行补充
+/// 结论行按状态给个图标：和「关于」那类菜单项一样占住图标列，整张菜单才是同一条竖线
+func headerSymbol(_ head: String) -> String {
+    if head.hasPrefix("正在领取") { return "hourglass" }
+    if head.hasPrefix("今天有异常") { return "exclamationmark.triangle" }
+    if head.hasPrefix("今天还没跑") { return "clock" }
+    if head.contains("已领齐") { return "checkmark.circle" }
+    return "questionmark.circle"
+}
+
+/// 菜单头：图标 + 粗体结论 + 一行补充
 final class HeaderRow: NSView {
     private var head: String
     private var sub: String
@@ -728,7 +737,17 @@ final class HeaderRow: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        (head as NSString).draw(at: NSPoint(x: GRID_TEXT_X, y: 12 + subH),
+        let headSize = (head as NSString).size(withAttributes: [.font: headFont])
+        let headY = 12 + subH
+        // 12pt 的 SF Symbol 摊成 16×16，和菜单项图标列（GRID_ICON_X + 16）落在同一格
+        let cfg = NSImage.SymbolConfiguration(paletteColors: [.labelColor])
+            .applying(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
+        if let icon = NSImage(systemSymbolName: headerSymbol(head), accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg) {
+            icon.draw(in: NSRect(x: GRID_ICON_X, y: headY + (headSize.height - 16) / 2,
+                                 width: 16, height: 16))
+        }
+        (head as NSString).draw(at: NSPoint(x: GRID_TEXT_X, y: headY),
                                 withAttributes: [.font: headFont, .foregroundColor: NSColor.labelColor])
         if !sub.isEmpty {
             (sub as NSString).draw(with: NSRect(x: GRID_TEXT_X, y: 6, width: textW, height: subH),
@@ -2112,7 +2131,9 @@ if CommandLine.arguments.contains("--dump-menu") {
             } else {
                 label = item.title
             }
-            print(pad + label + (item.hasSubmenu ? " ▸" : ""))
+            // [图标] 标记：核对「图标列是否每行都有」时不用靠肉眼数
+            let iconMark = item.image == nil ? "" : " [图标]"
+            print(pad + label + iconMark + (item.hasSubmenu ? " ▸" : ""))
             if let sub = item.submenu { walk(sub, depth + 1) }
         }
     }
