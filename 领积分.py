@@ -117,7 +117,7 @@ def log(msg):
 
 # 各家掉登录时该打开哪个软件重登（报错只许说人话 + 怎么办，不许把 HTTP 原文塞进菜单）
 RELOGIN_APP = {"Qoder": "QoderWake CN", "Trae": "Trae CN",
-               "MiniMax": "MiniMax Code", "CodeBuddy": "CodeBuddy"}
+               "MiniMax": "MiniMax Code", "CodeBuddy": "WorkBuddy", "WorkBuddy": "WorkBuddy"}
 
 
 def human_error(e, family):
@@ -1542,11 +1542,13 @@ WB_UA = "CLI/2.108.1 CodeBuddy/2.108.1"
 
 
 class WbAuthError(RuntimeError):
-    """凭据链救不回来（服务端已作废），只能打开 CodeBuddy 重新登录。"""
+    """凭据链救不回来（服务端已作废），只能打开 WorkBuddy 重新登录。"""
 
 
 WB_IDE_STATE = HOME / "Library" / "Application Support" / "CodeBuddy CN" / "User" / "globalStorage" / "state.vscdb"
 WB_IDE_KEYCHAIN = "CodeBuddy CN Safe Storage"
+# 判断「还依不依赖 CodeBuddy CN」看 App 在不在，不看登录库——卸载后数据目录还留着
+WB_IDE_APP = Path("/Applications/CodeBuddy CN.app")
 
 
 def workbuddy_ide_auth():
@@ -1579,27 +1581,60 @@ def workbuddy_ide_auth():
     return auth
 
 
-def _wb_chain():
-    """取当前凭据链。出处优先 IDE 自己那份（它会续期），拿不到再退回扩展目录的明文副本；
-    我们自己刷出来那份只在 seed 对得上时用——seed 是出处 accessToken 的指纹，
-    IDE 续期或你重新登录都会换指纹，旧链自动作废。"""
+def _wb_store_chain():
+    """读我们自己持着的那条链（.codebuddy-auth.json）。每次续期都会落盘，
+    CodeBuddy CN 卸载后这就是唯一来源。"""
+    if not WB_STORE.exists():
+        return None
     try:
-        auth = workbuddy_ide_auth()
-    except Exception as e:
-        if not WB_AUTH.exists():
-            raise WbAuthError(f"读不到 CodeBuddy 的登录态（{e}），打开一次 CodeBuddy") from e
-        log(f"[CodeBuddy] IDE 登录态读不到，退回扩展目录副本：{e}")
-        auth = json.loads(WB_AUTH.read_text(encoding="utf-8")).get("auth") or {}
-    if not auth.get("accessToken"):
-        raise WbAuthError("CodeBuddy 登录态里没有 accessToken，打开一次 CodeBuddy 重新登录")
-    seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
-    if WB_STORE.exists():
+        mine = json.loads(WB_STORE.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    if not (mine.get("accessToken") and mine.get("refreshToken")):
+        return None
+    return mine
+
+
+def _wb_chain():
+    """取当前凭据链。出处优先级：
+    ① CodeBuddy CN 还装着 → 用它自己那份（它会续期），seed 对得上就复用我们刷过的链；
+    ② 它没装（或自检模拟没装）→ 用我们自持的 .codebuddy-auth.json，不碰任何客户端文件；
+    ③ 再退回扩展目录的明文副本（老兜底）。
+    切换点在「App 在不在」，不是「登录库文件在不在」——卸载后数据目录还留着，
+    只按文件判断会继续拿旧令牌去撞续期接口，把整条链判死。"""
+    ide_auth, ide_err = None, None
+    if os.environ.get("XUPEI_WB_NO_IDE") == "1" or not WB_IDE_APP.exists():
+        ide_err = "CodeBuddy CN 没装"
+    else:
         try:
-            mine = json.loads(WB_STORE.read_text(encoding="utf-8"))
-        except ValueError:
-            mine = {}
-        if mine.get("seed") == seed and mine.get("accessToken"):
+            ide_auth = workbuddy_ide_auth()
+        except Exception as e:
+            ide_err = e
+
+    if ide_auth is None:
+        mine = _wb_store_chain()
+        if mine:
+            log(f"[CodeBuddy] 不依赖客户端（{ide_err}），用自持凭据")
             return mine
+        if not WB_AUTH.exists():
+            raise WbAuthError(f"读不到 CodeBuddy 的登录态（{ide_err}），重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
+        log(f"[CodeBuddy] IDE 登录态读不到，退回扩展目录副本：{ide_err}")
+        auth = json.loads(WB_AUTH.read_text(encoding="utf-8")).get("auth") or {}
+        if not auth.get("accessToken"):
+            raise WbAuthError("扩展目录副本里没有 accessToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
+        seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
+        return {"seed": seed, "accessToken": auth["accessToken"],
+                "refreshToken": auth.get("refreshToken"),
+                "expiresAt": auth.get("expiresAt") or 0,
+                "domain": auth.get("domain") or "www.codebuddy.cn"}
+
+    auth = ide_auth
+    if not auth.get("accessToken"):
+        raise WbAuthError("CodeBuddy 登录态里没有 accessToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
+    seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
+    mine = _wb_store_chain()
+    if mine and mine.get("seed") == seed:
+        return mine
     return {"seed": seed, "accessToken": auth["accessToken"],
             "refreshToken": auth.get("refreshToken"),
             "expiresAt": auth.get("expiresAt") or 0,
@@ -1609,9 +1644,9 @@ def _wb_chain():
 def _wb_refresh(chain):
     """用 refreshToken 换新链。拿到先落盘再返回——refresh token 是一次性的，不落盘等于把链丢掉。"""
     if not chain.get("refreshToken"):
-        raise WbAuthError("CodeBuddy 登录文件里没有 refreshToken，打开一次 CodeBuddy 重新登录")
+        raise WbAuthError("CodeBuddy 登录文件里没有 refreshToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
     if WB_DEAD.exists() and WB_DEAD.read_text(encoding="utf-8").strip() == chain["seed"]:
-        raise WbAuthError("CodeBuddy 登录已失效，打开一次 CodeBuddy 重新登录（已停止自动续期）")
+        raise WbAuthError("CodeBuddy 登录已失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy（已停止自动续期）")
     for host in (chain.get("domain") or "www.codebuddy.cn", WB_API[8:]):
         try:
             _, _, resp = http(f"https://{host}/v2/plugin/auth/token/refresh", method="POST", body={},
@@ -1622,7 +1657,7 @@ def _wb_refresh(chain):
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):   # 12153：这条链服务端已作废，重试第二次也不会活
                 _write_atomic(WB_DEAD, chain["seed"])
-                raise WbAuthError("CodeBuddy 登录已失效，打开一次 CodeBuddy 重新登录") from e
+                raise WbAuthError("CodeBuddy 登录已失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy") from e
             continue
         except Exception:
             continue
@@ -1641,7 +1676,7 @@ def _wb_refresh(chain):
                  if fresh["expiresAt"] else "未知")
         log(f"[CodeBuddy] 凭据已自动续期（有效期到 {until}）")
         return fresh
-    raise WbAuthError("CodeBuddy 续期失败，打开一次 CodeBuddy 重新登录")
+    raise WbAuthError("CodeBuddy 续期失败，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
 
 
 def workbuddy_token(refresh_now=False):
@@ -1663,7 +1698,7 @@ def workbuddy_call(token, path, body=None, method="POST", host=WB_API):
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
         if e.code in (401, 403):
-            raise WbAuthError("登录态失效，打开一次 CodeBuddy 重新登录") from e
+            raise WbAuthError("登录态失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy") from e
         try:
             return e.code, json.loads(raw)
         except ValueError:
@@ -1707,14 +1742,14 @@ def inventory_workbuddy():
     try:
         pkgs = workbuddy_packages()
     except RuntimeError as e:
-        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                       note=f"读不到（{e}）", state_text=short_state(str(e)))
         return None
     total = sum(p.get("CapacitySize") or 0 for p in pkgs)
     remain = sum(p.get("CapacityRemain") or 0 for p in pkgs)
     active = [p for p in pkgs if (p.get("CapacityRemain") or 0) > 0]
     expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
-    inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+    inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                   unit="分", total=total or None, remaining=remain or None,
                   purchased=0, gifted=total or None, used=total - remain if total else None,
                   expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
@@ -1779,9 +1814,9 @@ def collect_workbuddy():
     try:
         code, resp = workbuddy_post("/billing/meter/daily-checkin")
     except RuntimeError as e:
-        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                       note=str(e), state_text=short_state(str(e)))
-        return {"name": "CodeBuddy", "state": "error", "detail": str(e)}
+        return {"name": "WorkBuddy", "state": "error", "detail": str(e)}
     remain = inventory_workbuddy()   # 签到已发生在上面；快照在盘查函数里记，领完的数
     try:
         travel = workbuddy_travel()
@@ -1805,12 +1840,12 @@ def collect_workbuddy():
             pass
         LEDGER_LINES.append(grant)
         suffix = f"，连续 {streak} 天" if streak else ""
-        return {"name": "CodeBuddy", "state": "claimed",
+        return {"name": "WorkBuddy", "state": "claimed",
                 "detail": f"签到成功（+{credit} 分{suffix}）｜{travel}"}
     if resp.get("code") == 10001:
         log("[CodeBuddy] 今日已签到")
-        return {"name": "CodeBuddy", "state": "already", "detail": f"今日已签到｜{travel}"}
-    return {"name": "CodeBuddy", "state": "error",
+        return {"name": "WorkBuddy", "state": "already", "detail": f"今日已签到｜{travel}"}
+    return {"name": "WorkBuddy", "state": "error",
             "detail": f"签到失败（{str(resp.get('msg') or resp)[:80]}）"}
 
 
@@ -2809,8 +2844,8 @@ def main():
     except Exception as e:
         say = human_error(e, "CodeBuddy")
         log(f"[CodeBuddy] {say}（原始：{e}）")
-        items.append({"name": "CodeBuddy", "state": "error", "detail": say})
-        inventory_add("codebuddy", "CodeBuddy", "/Applications/CodeBuddy CN.app",
+        items.append({"name": "WorkBuddy", "state": "error", "detail": say})
+        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                       note=f"余额读不到（{say}）")
     finally:
         if started_wake:
@@ -2918,6 +2953,18 @@ if __name__ == "__main__":
             sys.exit(1)
         print(("已经是这个账号了：" if r.get("already") else "切换成功：") + r["name"]
               + ("" if r.get("already") else f"｜重新打开 Qoder 就生效｜原文件备份：{r['backup']}"))
+        sys.exit(0)
+    if "--seed-workbuddy" in sys.argv:
+        # 把当前客户端的链强制续期一次并落盘成「自持凭据」，之后即使卸载 CodeBuddy CN 也能继续领。
+        # 注意：refresh token 是一次性的，这一步会让 CodeBuddy CN 手里那条旧链失效。
+        try:
+            fresh = _wb_refresh(_wb_chain())
+        except Exception as e:
+            print(f"写入自持凭据失败：{e}", file=sys.stderr)
+            sys.exit(1)
+        until = (f"{datetime.fromtimestamp(fresh['expiresAt'] / 1000):%Y-%m-%d %H:%M}"
+                 if fresh.get("expiresAt") else "未知")
+        print(f"已写入自持凭据 {WB_STORE.name}（访问令牌有效期到 {until}）；以后不再依赖 CodeBuddy CN。")
         sys.exit(0)
     if "--balance" in sys.argv:
         i = sys.argv.index("--balance")

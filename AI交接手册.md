@@ -35,6 +35,14 @@
 
 ## 变更记录
 
+### 2026-11-25 卸载 CodeBuddy CN：凭据改为自持
+
+- **背景**：使用者要求卸载 CodeBuddy CN（App 已移入废纸篓，`~/Library/Application Support/CodeBuddy CN`、`CodeBuddyExtension` 两个数据目录保留，可回滚）。
+- **凭据**：`_wb_chain()` 增加一档——**App 不在时直接用项目根 `.codebuddy-auth.json`**（`--seed-workbuddy` 强制续期一次生成，之后每次续期落盘）。判断依据改成「App 在不在」，不是「登录库文件在不在」：数据目录还留着，只看文件会拿旧令牌撞续期接口、把链判死。
+- **显示**：台账 `service` 仍是 `CodeBuddy`（改了会切断历史趋势），只在显示层映射成 `WorkBuddy`（`serviceDisplayName`）；盘查行名与图标路径改为 `/Applications/WorkBuddy.app`；前台识别去掉 `com.tencent.codebuddycn`、保留 `com.tencent.workbuddy.mac`。
+- **恢复**：自持链若被服务端作废，本机没有第二源头了——失效提示改成「重装一次 CodeBuddy CN、登录后跑 `--seed-workbuddy`」。
+- **验证**：`--seed-workbuddy` 成功（访问令牌到 12-23）；`XUPEI_WB_NO_IDE=1` 模拟无客户端，余额与签到均正常；真卸载后再跑一轮仍 `今日已签到`；菜单 `--dump` 显示「WorkBuddy 消耗」；`swiftc -typecheck`、`py_compile`、冒烟全过；App 重打包 build 23。
+
 ### 2026-11-25 菜单栅格按 macOS 27 实测重设
 - 症状：「活动」的图标比「详情 / 操作 / 关于」靠右一格。
 - 量法：临时写了个程序把真菜单弹出来，`cacheDisplay` 后按像素扫亮列——带图标的系统菜单项图标墨迹起于 **16.5pt**、标题墨迹起于 **36pt**；自绘行原来按 `GRID_ICON_X=18` / `GRID_TEXT_X=42` 画，所以整体右移 2–6pt。

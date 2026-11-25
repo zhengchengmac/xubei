@@ -382,7 +382,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             let total = items.reduce(0) { $0 + $1.1 }
             // 最早这一笔自己的分数写在日期后面：只写日期会让人以为整家都是那天到期
             let soonAmount = items.first(where: { $0.0 == soon })?.1 ?? 0
-            expiryLines.append((soon, "\(svc) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
+            expiryLines.append((soon, "\(serviceDisplayName(svc)) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
                 + "（\(whenText)，共 \(items.count) 笔 \(total) 分）"))
         }
         let joined = expiryLines.sorted { $0.0 < $1.0 }.map { $0.1 }
@@ -398,7 +398,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             for (svc, when, amount) in soonGrants {
                 let d = Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
                 let whenText = Calendar.current.isDate(when, inSameDayAs: now) ? "今天" : "\(max(d, 1)) 天后"
-                lines.append("  \(df2.string(from: when)) \(svc) \(amount) 分 · \(whenText)")
+                lines.append("  \(df2.string(from: when)) \(serviceDisplayName(svc)) \(amount) 分 · \(whenText)")
             }
         }
     }
@@ -430,7 +430,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         let snaps = snapshots(svc)
         guard let last = snaps.last else { continue }
         // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
-        var display = svc
+        var display = serviceDisplayName(svc)
         if svc == "Qoder",
            let who = ledger.last(where: { $0.type == "balance" && $0.service == svc
                && $0.account_name?.isEmpty == false })?.account_name {
@@ -609,6 +609,12 @@ func appFamily(_ key: String) -> (String, Int) {
         }
     }
     return (key, -1)
+}
+
+/// 台账里的 service 名是历史键，改了就切断趋势，所以只在显示时映射成现在的 App 名。
+/// CodeBuddy CN 2026-11-25 已卸载，签到改由 WorkBuddy 提供（同一账号同一套分）。
+func serviceDisplayName(_ svc: String) -> String {
+    svc == "CodeBuddy" ? "WorkBuddy" : svc
 }
 
 func appPriority(_ app: InvApp) -> Int {
@@ -1165,9 +1171,8 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.moonshot.kimichat": ("kimi", "/Applications/Kimi.app"),
     "dev.zcode.app": ("zcode", "/Applications/ZCode.app"),
     "com.deepseek.dsh": ("deepseek", "/Applications/DeepSeek Harness.app"),
-    "com.tencent.codebuddycn": ("codebuddy", "/Applications/CodeBuddy CN.app"),
-    // WorkBuddy 与 CodeBuddy 是同一账号、同一套积分，但对使用者来说是两个 App：
-    // 切到 WorkBuddy 时要显示 WorkBuddy 自己的图标 + 同一份余额，不能还停在杯子上。
+    // 这份积分现在由 WorkBuddy 提供（CodeBuddy CN 已于 2026-11-25 卸载，同一账号同一套分）：
+    // 切到 WorkBuddy 时显示它自己的图标 + 同一份余额，不再停在杯子上。
     "com.tencent.workbuddy.mac": ("codebuddy", "/Applications/WorkBuddy.app"),
 ]
 
