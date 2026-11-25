@@ -1166,6 +1166,9 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "dev.zcode.app": ("zcode", "/Applications/ZCode.app"),
     "com.deepseek.dsh": ("deepseek", "/Applications/DeepSeek Harness.app"),
     "com.tencent.codebuddycn": ("codebuddy", "/Applications/CodeBuddy CN.app"),
+    // WorkBuddy 与 CodeBuddy 是同一账号、同一套积分，但对使用者来说是两个 App：
+    // 切到 WorkBuddy 时要显示 WorkBuddy 自己的图标 + 同一份余额，不能还停在杯子上。
+    "com.tencent.workbuddy.mac": ("codebuddy", "/Applications/WorkBuddy.app"),
 ]
 
 /// 一家多行的（ZCode 双模型）把两个百分比上下堆叠画成一张图，
@@ -2056,7 +2059,13 @@ if CommandLine.arguments.contains("--dump") {
         || activeKey != nil
     let frontName = front?.localizedName ?? "认不到"
     print("菜单栏：\(visible ? "显示" : "隐藏")（\(reason)｜当前前台：\(frontName)）")
-    print("标题：" + (allClaimed(snapshot, running: false, now: now) ? "（不写字，只显示实心满杯）" : title))
+    let defaultTitle = allClaimed(snapshot, running: false, now: now) ? "（不写字，只显示实心满杯）" : title
+    if let key = activeKey {
+        // 在用某家时菜单栏换成它的实时余额，默认那行 3/4 不显示；这里如实说明，别让自检口子说谎
+        print("标题：已切到 \(key) 的实时余额（默认态是 \(defaultTitle)）")
+    } else {
+        print("标题：\(defaultTitle)")
+    }
     print("结论：\(head)")
     if !sub.isEmpty { print("补充：\(sub)") }
     for (i, text) in lines.enumerated() { print("第\(i + 1)行：\(text)") }
