@@ -83,6 +83,7 @@ struct InvApp: Codable {
     var uid8: String? = nil          // Qoder 账号行：切换登录账号要用
     var switchable: Bool? = nil    // 有没有登录快照（没快照切不了）
     var claimed: Double? = nil     // 本机台账累计领到的分数（README 定义的「领」）
+    var today_claimed: Double? = nil  // 今天实际领到的积分，由台账按本地日期现算
     var state_text: String? = nil  // 菜单里直接显示的短原因：掉登录 / 没接口 / 没接 Go / 用不了
     var usable: Bool? = nil        // false=余额还有但实际跑不了任务，折进失效区
 }
@@ -617,6 +618,46 @@ func serviceDisplayName(_ svc: String) -> String {
     svc == "CodeBuddy" ? "WorkBuddy" : svc
 }
 
+/// 每家今天实际领到的积分：只认台账里单位是分的 grant / bonus，按本机日期归天。
+/// Qoder 导入账号各看各的；今天没领或没有领取通道的家明确显示 0，不拿累计数冒充。
+func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [InvApp] {
+    let today = dayFormat.string(from: now)
+    var totals: [String: Double] = [:]
+    var qoderAccounts: [String: Double] = [:]
+    for line in ledger {
+        guard line.type == "grant" || line.type == "bonus", (line.unit ?? "分") == "分",
+              let service = line.service else { continue }
+        let day: String
+        if let date = line.date, !date.isEmpty {
+            day = String(date.prefix(10))
+        } else if let claimed = line.claimed_at, let when = parseStamp(claimed) {
+            day = dayFormat.string(from: when)
+        } else {
+            continue
+        }
+        guard day == today else { continue }
+        let amount = Double(line.amount ?? 0)
+        totals[service, default: 0] += amount
+        if service == "Qoder", let account = line.account, !account.isEmpty {
+            qoderAccounts[account, default: 0] += amount
+        }
+    }
+    let serviceNames = ["qoder": "Qoder", "trae": "Trae",
+                        "minimax": "MiniMax", "codebuddy": "CodeBuddy"]
+    return apps.map { app in
+        var row = app
+        let family = appFamily(app.key).0
+        if family == "qoder", let uid8 = app.uid8, !uid8.isEmpty {
+            row.today_claimed = qoderAccounts[uid8] ?? 0
+        } else if let service = serviceNames[family] {
+            row.today_claimed = totals[service] ?? 0
+        } else {
+            row.today_claimed = 0
+        }
+        return row
+    }
+}
+
 func appPriority(_ app: InvApp) -> Int {
     let (base, n) = appFamily(app.key)
     guard let i = APP_PRIORITY.firstIndex(of: base) else { return APP_PRIORITY.count * 10 }
@@ -958,6 +999,8 @@ final class AppBarRow: NSView {
                              width: barW - nameW, height: 18)
         addSubview(value)
 
+        var detail = ""
+        var detailColor = NSColor.secondaryLabelColor
         if let expires = app.expires, !expires.isEmpty {
             let known = app.remaining != nil
             let usedUp = known && (app.remaining ?? 0) <= 0
@@ -986,13 +1029,29 @@ final class AppBarRow: NSView {
                 text = "\(s) · \(text)"
                 color = .systemOrange
             }
-            let when = NSTextField(labelWithString: text)
-            when.font = .systemFont(ofSize: 10.5)
-            when.textColor = color
-            when.lineBreakMode = .byTruncatingTail
-            when.frame = NSRect(x: GRID_TEXT_X, y: 11, width: barW, height: 12)
-            addSubview(when)
+            detail = text
+            detailColor = color
         }
+        let earned = app.today_claimed ?? 0
+        let earnedText = earned > 0 ? "今日 +\(fmtAmount(earned)) 分" : "今日 0 分"
+        let detailText = NSMutableAttributedString(string: earnedText, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5),
+            .foregroundColor: earned > 0 ? NSColor.systemGreen : .secondaryLabelColor,
+        ])
+        if !detail.isEmpty {
+            detailText.append(NSAttributedString(string: " · ", attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+            detailText.append(NSAttributedString(string: detail, attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5),
+                .foregroundColor: detailColor,
+            ]))
+        }
+        let detailField = NSTextField(labelWithAttributedString: detailText)
+        detailField.lineBreakMode = .byTruncatingTail
+        detailField.frame = NSRect(x: GRID_TEXT_X, y: 11, width: barW, height: 12)
+        addSubview(detailField)
 
         var fractions: [(Double, NSColor, NSColor)] = []
         if dead {
@@ -1449,10 +1508,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snapshot = loadStatus()
         let inv = loadInventory()
         let campaigns = inv?.campaigns ?? []
-        let apps = inv?.apps ?? []
+        let ledger = loadLedger()
+        let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: Date())
         let freeModels = inv?.free_models ?? []
         let (title, head, sub, details) = compose(snapshot: snapshot, running: running,
-                                                  ledger: loadLedger(), campaigns: campaigns,
+                                                  ledger: ledger, campaigns: campaigns,
                                                   apps: apps, freeModels: freeModels)
         headText = head
         subText = sub
@@ -1538,12 +1598,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rowViews.removeAll()
         headerRow = nil
         let inv = loadInventory()
-        let apps = inv?.apps ?? []
+        let now = Date()
+        let ledger = loadLedger()
+        let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: now)
         let campaigns = inv?.campaigns ?? []
         let freeModels = inv?.free_models ?? []
-        let now = Date()
         let (activeApps, deadApps) = splitApps(apps)
-        let expiries = upcomingExpiries(loadLedger(), now: now)
+        let expiries = upcomingExpiries(ledger, now: now)
         let expiryByKey = expiriesByKey(expiries)
         let activeModels = freeModels.filter { !modelIsEnded($0, now: now) }
             .sorted { (modelEndDate($0) ?? .distantFuture) < (modelEndDate($1) ?? .distantFuture) }
@@ -1910,13 +1971,14 @@ if CommandLine.arguments.contains("--render-rows") {
         }
     }
     let inv = loadInventory()
-    let apps = inv?.apps ?? []
+    let ledger = loadLedger()
+    let now = Date()
+    let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: now)
     let campaigns = inv?.campaigns ?? []
     let freeModels = inv?.free_models ?? []
     let (_, head, sub, lines) = compose(snapshot: loadStatus(), running: false,
-                                        ledger: loadLedger(), campaigns: campaigns, apps: apps,
+                                        ledger: ledger, campaigns: campaigns, apps: apps,
                                         freeModels: freeModels)
-    let now = Date()
     let (activeApps, deadApps) = splitApps(apps)
     let activeModels = freeModels.filter { !modelIsEnded($0, now: now) }
     let endedModels = freeModels.filter { modelIsEnded($0, now: now) }
@@ -1928,7 +1990,7 @@ if CommandLine.arguments.contains("--render-rows") {
     save(SectionRow(title: "额度", legend: true, width: w), "section-quota")
     save(ActivityRow(title: "活动", count: max(1, campaignItems(campaigns).count), width: w), "activity")
     // 和 rebuildMenu 用同一份到期小字（menuRow），渲染出来的才是菜单里真实那一行
-    let expiryByKey = expiriesByKey(upcomingExpiries(loadLedger(), now: now))
+    let expiryByKey = expiriesByKey(upcomingExpiries(ledger, now: now))
     for a in activeApps {
         save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now).app, width: w), a.key)
     }
@@ -1960,10 +2022,11 @@ if CommandLine.arguments.contains("--dump") {
     let now = Date()
     let inv = loadInventory()
     let campaigns = inv?.campaigns ?? []
-    let apps = inv?.apps ?? []
+    let ledger = loadLedger()
+    let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: now)
     let freeModels = inv?.free_models ?? []
     let (title, head, sub, lines) = compose(snapshot: snapshot, running: false,
-                                            ledger: loadLedger(), campaigns: campaigns,
+                                            ledger: ledger, campaigns: campaigns,
                                             apps: apps, freeModels: freeModels)
     let problem = shouldShow(snapshot, now: now)
     let reveal = revealRequested(now: now)
@@ -2008,19 +2071,20 @@ if CommandLine.arguments.contains("--dump") {
     }
     if let inv = inv {
         print("积分盘查（更新于 \(inv.updated_at)）：")
-        for a in inv.apps {
+        for a in apps {
             let when = (a.expires?.isEmpty == false) ? "  有效期: \(a.expires!)" : ""
             let state = (a.state_text?.isEmpty == false) ? "  · \(a.state_text!)" : ""
+            let earned = "  今日实领: \(fmtAmount(a.today_claimed ?? 0)) 分"
             if let total = a.total, let remaining = a.remaining {
                 print("  \(a.name)  剩 \(fmtAmount(remaining)) / \(fmtAmount(total)) \(a.unit ?? "")"
-                      + "\(state)  [\(a.note ?? "")]\(when)")
+                      + "\(state)  [\(a.note ?? "")]\(when)\(earned)")
             } else if let s = a.state_text, !s.isEmpty {
-                print("  \(a.name)  \(s)  [\(a.note ?? "")]")
+                print("  \(a.name)  \(s)  [\(a.note ?? "")]\(earned)")
             } else if a.quota_known == false {
                 // 没数字但接口给了结论（ZCode 名下没套餐、Qoder 提示行）：照它说，别报"读不到"
-                print("  \(a.name)  \(a.expires ?? "—")  [\(a.note ?? "")]")
+                print("  \(a.name)  \(a.expires ?? "—")  [\(a.note ?? "")]\(earned)")
             } else {
-                print("  \(a.name)  读不到  [\(a.note ?? "")]")
+                print("  \(a.name)  读不到  [\(a.note ?? "")]\(earned)")
             }
         }
         if let models = inv.free_models, !models.isEmpty {

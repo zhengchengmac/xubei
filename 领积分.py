@@ -1449,11 +1449,13 @@ def collect_trae():
     except Exception:
         after = "?"
     # Trae 签到接口不给到期时间：只记"领过多少分"，不写 expires_at，就不会进到期看板。
-    # 发放额先从 claim 返回里找，找不到用签到前后余额差兜底。
+    # 发放额先从 claim 返回里找，找不到用签到接口返回的当日奖励，最后才用余额差兜底。
+    # status.credits 是"签到那份额外"，不是账户总余额；2026-11-25 实测领前领后都是 100，
+    # 只看差值会错误记成 0。
     cd = claim.get("data") if isinstance(claim.get("data"), dict) else {}
     got = 0
     for v in (claim.get("amount"), claim.get("credits"), cd.get("amount"),
-              (after - before) if isinstance(after, (int, float)) else None):
+              after, before, (after - before) if isinstance(after, (int, float)) else None):
         try:
             n = float(v) if v is not None else 0
         except (TypeError, ValueError):

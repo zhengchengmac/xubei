@@ -89,6 +89,15 @@ else
   bad "额度仍有自绘逻辑，或 button.title 缺失"
 fi
 
+# ⑦ 每家菜单行都要显示今天实领积分；读数由台账按本地日期现算，不依赖盘查缓存
+if grep -Fq "func withTodayClaimed(" Sources/main.swift && \
+   grep -Fq "row.today_claimed" Sources/main.swift && \
+   grep -Fq "今日 +" Sources/main.swift; then
+  ok "每家菜单行都有今日实领积分读数"
+else
+  bad "今日实领积分读数缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
