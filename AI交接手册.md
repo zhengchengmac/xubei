@@ -35,6 +35,14 @@
 
 ## 变更记录
 
+### 2026-11-26 全面体检：修台账快照两处回归、Qoder 文案改「已领过（每天 10:00 刷新）」
+
+- **快照只在 Wake 账号匹配时写**（`inventory_qoder_accounts()` 里 `if a["uid"] == _wake_uid()`）：卸载 QoderWake 后 `_wake_uid()` 恒空，**两个账号的余额快照一条都不落**，消耗行冻结在卸载当天。改为每个导入账号各记一条。
+- **快照节流键只按 service**（`_flush_ledger_lines()` 的 `last_bal[service]`）：Qoder 双账号同一轮各写一条时，先写的更新键、后写的被 600 秒去重跳过——台账里 2770 的快照一条都没有。键改成 `service + "\0" + account`，同家不同账号各算各的节流。
+- **「今日已领」文案误导**：活动场次每天 10:00（UTC+8）刷新，10 点前那笔 `CLAIMED` 是昨天的场次。文案改成「已领过（每天 10:00 刷新）」，`qoder_direct_verdict` 的判据词同步改成「已领过」；文档补上定时排程（10:01 / 15:01 / 20:01）与 10:00 刷新的对应关系。
+- **清理最后一个 `datetime.utcfromtimestamp`**（MiniMax expires_at，1725 行）：换 `fromtimestamp(tz=timezone.utc)`，`py_compile -W error::DeprecationWarning` 全绿。
+- **体检结论**：Qoder「今日已领」判据与排程自洽，没有漏领（今天场次 10:01 那轮正常领取）；8 家 `--balance` 实跑全过；台账 grant/bonus 的日期解析、分账号统计（`withTodayClaimed`）核对无误；菜单树 16 项分组无重复入口；渲染图「今日 +N 分」排版完整。
+
 ### 2026-11-26 ZCode 按当前在用的模型显示；菜单栏选行/文字收成唯一入口
 
 - **报障**：使用者已在 ZCode 里切到 GLM-5.3-Flash，菜单栏还显示 5.4 的 `0%`。原因：11-25 的做法是取两个模型里「更紧张的那个」（`pcts.min()`），而 5.4 已用光、5.3-Flash 还剩九成，于是永远显示 5.4。

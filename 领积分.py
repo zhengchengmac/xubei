@@ -817,7 +817,9 @@ def collect_qoder_accounts(wake_uid):
         todo = [c for c in items if c.get("actionType") == "CLAIM_BENEFIT"
                 and str(c.get("claimStatus") or "").upper() == "CLAIMABLE" and c.get("campaignId")]
         if not todo:
-            lines.append(f"{label} {'今日已领' if any(c.get('actionType') == 'CLAIM_BENEFIT' for c in items) else '今天没有可领的活动'}")
+            # 文案说「已领过」不说「今日已领」：活动每天 10:00（UTC+8）才刷新，10 点前那笔
+            # CLAIMED 是昨天的场次，说「今日已领」会让人以为今天领过了（2026-11-26 核对定时排程后改）
+            lines.append(f"{label} {'已领过（每天 10:00 刷新）' if any(c.get('actionType') == 'CLAIM_BENEFIT' for c in items) else '今天没有可领的活动'}")
             continue
         got, failed = 0, []
         for c in todo:
@@ -939,13 +941,15 @@ def inventory_qoder_accounts(wake_id=""):
         total, remain = add_total + plan_total, (add.get("remaining") or 0) + (plan.get("remaining") or 0)
         used = (add.get("used") or 0) + (plan.get("used") or 0)
         cred = _cn_date((a.get("expiresAt") or "")[:10]) if a.get("expiresAt") else ""
-        if a["uid"] == _wake_uid():
-            merged = {"total": total, "used": used, "remaining": remain,
-                      "percentage": add.get("percentage"), "unit": add.get("unit")}
-            who = {"account": a["uid"][:8]}
-            if a.get("phoneTail"):
-                who["account_name"] = a["phoneTail"]
-            LEDGER_LINES.append(_balance_line("Qoder", add_on=merged, plan=plan, combined=True, **who))
+        # 台账快照：每个导入账号各记一条（2026-11-26 修——原来只记 Wake 绑定的那个，
+        # 卸载 Wake 后 _wake_uid() 返回空，一条都不写，消耗行冻结在卸载当天；
+        # 配套把 _flush_ledger_lines 的节流键改成 service+account，两账号互不顶掉）
+        merged = {"total": total, "used": used, "remaining": remain,
+                  "percentage": add.get("percentage"), "unit": add.get("unit")}
+        who = {"account": a["uid"][:8]}
+        if a.get("phoneTail"):
+            who["account_name"] = a["phoneTail"]
+        LEDGER_LINES.append(_balance_line("Qoder", add_on=merged, plan=plan, combined=True, **who))
         inventory_add(key, name, "/Applications/Qoder CN.app", unit="分",
                       uid8=uid8, switchable=bool(a.get("snapshot")),
                       total=total, remaining=remain,
@@ -1110,7 +1114,7 @@ def qoder_direct_verdict(lines):
     if not lines:
         return "error", "没有导入 Qoder 账号：在 Qoder 桌面端登录该账号后双击「导入桌面端Qoder账号.command」"
     bad = any(any(w in s for w in QODER_BAD_WORDS) for s in lines)
-    if not bad and any(("领到" in s or "今日已领" in s) for s in lines):
+    if not bad and any(("领到" in s or "已领过" in s) for s in lines):
         return ("claimed" if any("领到" in s for s in lines) else "already"), "、".join(lines)
     if not bad:
         # 活动结束或还没开：接口正常、只是没东西可领，按「没有可领」算，不报故障
@@ -1720,7 +1724,7 @@ def collect_minimax():
             "type": "grant", "service": "MiniMax", "amount": points,
             "grant_id": f"minimax-{claim.get('claim_id')}",
             "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-            "expires_at": datetime.utcfromtimestamp(exp / 1000).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_at": datetime.fromtimestamp(exp / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
     return {"name": "MiniMax", "state": "claimed", "detail": f"签到成功（第 {claim.get('day_no')} 天 +{points} 分）"}
 
@@ -2075,7 +2079,9 @@ def _flush_ledger_lines(min_gap=0):
             if d.get("grant_id"):
                 seen_grants.add(d["grant_id"])
             if d.get("type") == "balance" and d.get("service"):
-                last_bal[d["service"]] = (d.get("date") or "", d.get("at") or "")
+                # 同一家不同账号（Qoder 双账号）各算各的节流，别互相顶掉（2026-11-26 修）
+                bal_key = d["service"] + ("\x00" + str(d.get("account")) if d.get("account") else "")
+                last_bal[bal_key] = (d.get("date") or "", d.get("at") or "")
     now = datetime.now()
     out = []
     for line in LEDGER_LINES:
@@ -2084,7 +2090,8 @@ def _flush_ledger_lines(min_gap=0):
                 continue      # 同一笔重复领取不重复记账
             seen_grants.add(line["grant_id"])
         elif line.get("type") == "balance" and min_gap > 0:
-            date_, at_ = last_bal.get(line.get("service"), ("", ""))
+            bal_key = str(line.get("service")) + ("\x00" + str(line.get("account")) if line.get("account") else "")
+            date_, at_ = last_bal.get(bal_key, ("", ""))
             if at_:
                 try:
                     prev = datetime.strptime(f"{date_} {at_}", "%Y-%m-%d %H:%M")
@@ -2092,7 +2099,7 @@ def _flush_ledger_lines(min_gap=0):
                         continue
                 except ValueError:
                     pass      # 旧格式没有 at：当它很久以前，照写
-            last_bal[line.get("service")] = (line.get("date") or "", line.get("at") or "")
+            last_bal[bal_key] = (line.get("date") or "", line.get("at") or "")
         out.append(line)
     if out:
         with open(LEDGER_FILE, "a", encoding="utf-8") as f:
