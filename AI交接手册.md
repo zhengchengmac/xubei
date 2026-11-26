@@ -48,7 +48,7 @@
 - **报障**：使用者已在 ZCode 里切到 GLM-5.3-Flash，菜单栏还显示 5.4 的 `0%`。原因：11-25 的做法是取两个模型里「更紧张的那个」（`pcts.min()`），而 5.4 已用光、5.3-Flash 还剩九成，于是永远显示 5.4。
 - **当前模型从哪读**：ZCode 没有全局「当前模型」，选择器是**按任务**存的——`~/.zcode/v2/tasks-index.sqlite` 的 `tasks.model`（形如 `account:bigmodel-start-plan/GLM-5.3-Flash`）。`zcode_current_model()` 只读打开，取「最近更新的、未删除的任务」的模型名最后一段。`setting.json`、`provider_config.json`、`dev.zcode.app.plist` 里都没有这个状态，别再去那儿找。
 - **采集器**：`inventory_zcode()` 给套餐里对应的那行标 `current: true`（`inventory_add` 新增 `current` 参数）。匹配用套餐名对模型名**按结尾比、不分大小写**，`GLM-5.3` 不会误中 `GLM-5.3-Flash`。读不到就一行都不标；任何失败只返回 `None`，不拖累额度读取。
-- **App**：`InvApp.current`；`zcodePrimary()` 认标记；`statusRows()` 把 ZCode 筛到这一行；该行第二行小字以「当前在用」开头（口径同 Qoder「桌面端在用」）；`splitApps` 让它用光也不折进失效区；`notifyLowQuota` 对 ZCode 也只看这一行。
+- **App**：`InvApp.current`；`zcodePrimary()` 认标记；`statusRows()` 把 ZCode 筛到这一行；该行第二行小字以「当前在用」开头（口径同 Qoder「桌面端在用」）；`notifyLowQuota` 对 ZCode 也只看这一行。**同日补充（使用者报「用完了为什么还显示」）**：`splitApps` 不再给 ZCode 当前行开折叠豁免——用光照常收进「已失效 / 读不到」，主区只留还能用的行；菜单栏 0% 警示保留（选行走 `statusRows`，与折叠无关）。。
 - **唯一入口**：新抽出三个全局纯函数 `quotaPercent` / `statusRows` / `quotaTitle`，`refresh()` 和 `--dump` 共用——`--dump` 标题那行现在直接写出会显示的数字和取的是哪一行。新增 `--dump --as zcode`（按「前台是某家」核对，不用真切窗口）。删掉了 `App.percent` 实例方法。
 - **回退**：读不到当前模型时仍显示「最紧张的那个」，和 11-25 行为一致。
 - **验证**：真实数据 `--dump --as zcode` → ` 38% ← ZCode GLM-5.3-Flash`；`--as qoder` / 真实前台 WorkBuddy 不受影响；临时目录模拟「当前模型用光」→ `0%` 且该行留主区、「读不到当前模型」→ 回退 `20%`；`--render-rows` 的 ZCode 行第二行「今日 0 分 · 当前在用 · 有效期到…」完整未截断；冒烟新增闸门 ⑦。

@@ -752,13 +752,14 @@ func quotaTitle(rows: [InvApp]) -> String? {
 /// 主区 / 折叠区分行的唯一入口：rebuildMenu、--render-rows 都走这里，判据不会两处漂移
 func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
     let sorted = apps.sorted(by: appSortLess)
+    // 折叠口径（2026-11-26 使用者明确）：额度用完 / 过期 / 读不到的行一律收进
+    // 「已失效 / 读不到」，主区只留还能用的行。Qoder 的 keep 例外——桌面端正在用的
+    // 账号是身份标识，读不到也要留在主区让人看见。ZCode「当前在用」的模型用光了
+    // 照常折叠，菜单栏的 0% 警示不受影响（选行走 statusRows，不经过这里）。
     let keep = qoderPrimary(apps)
-    // 「当前在用」的行不折叠，口径同 Qoder：桌面端在用的账号即使失效也留主区。
-    // ZCode 当前模型用光了也该留在主区，跟菜单栏显示的 0% 对得上（2026-11-26）
-    let keepInMain = Set([keep, zcodePrimary(apps)].compactMap { $0 })
     var active: [InvApp] = [], dead: [InvApp] = []
     for a in sorted {
-        if appIsDead(a) && !keepInMain.contains(a.key) { dead.append(a) } else { active.append(a) }
+        if appIsDead(a) && a.key != keep { dead.append(a) } else { active.append(a) }
     }
     // 主区顺序：Qoder 各账号置顶，其余按剩余积分从少到多（2026-11-24 使用者要求「倒数排列」，快用完的排前面）
     let qoderRows = active.filter { appFamily($0.key).0 == "qoder" }
