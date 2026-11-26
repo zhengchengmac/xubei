@@ -86,6 +86,7 @@ struct InvApp: Codable {
     var today_claimed: Double? = nil  // 今天实际领到的积分，由台账按本地日期现算
     var state_text: String? = nil  // 菜单里直接显示的短原因：掉登录 / 没接口 / 没接 Go / 用不了
     var usable: Bool? = nil        // false=余额还有但实际跑不了任务，折进失效区
+    var current: Bool? = nil       // 一家多行里「当前在用」的那个（ZCode 双模型，采集器按最近任务标的）
 }
 
 struct Credential: Codable {
@@ -688,13 +689,76 @@ func qoderPrimary(_ apps: [InvApp]) -> String? {
     return rows.first(where: { $0.remaining != nil })?.key
 }
 
+/// ZCode 当前在用的那一行：采集器按「最近一个任务用的模型」给那行标了 current。
+/// 菜单栏选行、低额度通知都走这个入口，判据不会两处漂移。
+/// 读不到（ZCode 没跑过 / 当前模型不在套餐里）返回 nil，调用方自己回退。
+func zcodePrimary(_ apps: [InvApp]) -> String? {
+    apps.first(where: {
+        appFamily($0.key).0 == "zcode" && $0.current == true && $0.remaining != nil
+    })?.key
+}
+
+/// 一行的剩余百分比：有周期总量（或接口直接给 %）才算得出；
+/// 接口只给当前余额的（Trae / MiniMax）返回 nil，那种显示「N 分」，不编百分比。
+func quotaPercent(_ app: InvApp) -> Int? {
+    if app.unit == "%" { return Int((app.remaining ?? 0).rounded()) }
+    let total = app.basis ?? app.total ?? 0
+    guard total > 0, let remaining = app.remaining else { return nil }
+    return Int((min(remaining, total) / total * 100).rounded())
+}
+
+/// 前台是某一家时，状态项该看盘查里的哪几行。
+/// refresh() 和 --dump 共用这一个入口，两边的选行判据不会漂移。
+func statusRows(key: String, apps: [InvApp]) -> [InvApp] {
+    let all = apps.filter { $0.key == key || $0.key.hasPrefix(key + "-") }
+    if key == "qoder" {
+        // 桌面端在用的导入账号优先，没有就退回导入账号里第一个有数字的行。
+        // QoderWake 卸载后不再生成「qoder」占位行，只认它会导致前台 Qoder 余额显示成「 —」。
+        let rows = all.filter { $0.key == (qoderPrimary(apps) ?? "qoder") }
+        return rows.isEmpty ? all.filter { $0.key == "qoder" } : rows
+    }
+    if key == "zcode" {
+        // 双模型只显示「当前在用」的那个（2026-11-26 使用者切到 5.3-Flash 后，
+        // 菜单栏还显示 5.4 的 0%）。采集器按最近任务用的模型标了 current；
+        // 读不到就留着全部行，由 quotaTitle 按「更紧张的那个」回退。
+        if let primary = zcodePrimary(apps) {
+            return all.filter { $0.key == primary }
+        }
+    }
+    return all
+}
+
+/// 前台是某一家时，状态项上显示的文字。refresh() 和 --dump 共用这一个入口，
+/// 所以 --dump 报的数字就是菜单栏上真实显示的那个（2026-11-25 修过一次 --dump 说谎）。
+/// 返回 nil = 这家现在没有可显示的数字，调用方显示「 —」。
+func quotaTitle(rows: [InvApp]) -> String? {
+    guard !rows.isEmpty else { return nil }
+    // 额度只能交给系统文字（button.title）：自绘拿不到菜单栏真实颜色。
+    // 本机实测系统外观偏好是浅色（AppleInterfaceStyle 未设）但菜单栏是黑色
+    // （macOS 27 的菜单栏自动样式跟壁纸走），而 UIDesignRequiresCompatibility 下
+    // effectiveAppearance 被固定成浅色——两条路都读不到真实底色，
+    // 自绘图必然把黑字画到黑底上（2026-11-13、11-25 两次报障）。
+    let pcts = rows.compactMap { quotaPercent($0) }
+    if pcts.count == rows.count {
+        // 多行只留一个数字省横向空间：取最紧张的那个；菜单「额度」区里每行仍各占一行
+        return " \(pcts.min() ?? 0)%"
+    }
+    if let remaining = rows.first?.remaining {
+        return " \(fmtAmount(remaining))\(rows.first?.unit ?? "")"
+    }
+    return nil
+}
+
 /// 主区 / 折叠区分行的唯一入口：rebuildMenu、--render-rows 都走这里，判据不会两处漂移
 func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
     let sorted = apps.sorted(by: appSortLess)
     let keep = qoderPrimary(apps)
+    // 「当前在用」的行不折叠，口径同 Qoder：桌面端在用的账号即使失效也留主区。
+    // ZCode 当前模型用光了也该留在主区，跟菜单栏显示的 0% 对得上（2026-11-26）
+    let keepInMain = Set([keep, zcodePrimary(apps)].compactMap { $0 })
     var active: [InvApp] = [], dead: [InvApp] = []
     for a in sorted {
-        if appIsDead(a) && a.key != keep { dead.append(a) } else { active.append(a) }
+        if appIsDead(a) && !keepInMain.contains(a.key) { dead.append(a) } else { active.append(a) }
     }
     // 主区顺序：Qoder 各账号置顶，其余按剩余积分从少到多（2026-11-24 使用者要求「倒数排列」，快用完的排前面）
     let qoderRows = active.filter { appFamily($0.key).0 == "qoder" }
@@ -1031,6 +1095,11 @@ final class AppBarRow: NSView {
             }
             detail = text
             detailColor = color
+        }
+        // 「当前在用」放第二行开头（口径同 Qoder 的「桌面端在用」）：
+        // 菜单栏只显示一个百分比，这里得让人对得上是哪一行
+        if app.current == true {
+            detail = detail.isEmpty ? "当前在用" : "当前在用 · " + detail
         }
         let earned = app.today_claimed ?? 0
         let earnedText = earned > 0 ? "今日 +\(fmtAmount(earned)) 分" : "今日 0 分"
@@ -1372,13 +1441,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func percent(_ app: InvApp) -> Int? {
-        if app.unit == "%" { return Int((app.remaining ?? 0).rounded()) }
-        let total = app.basis ?? app.total ?? 0
-        guard total > 0, let remaining = app.remaining else { return nil }
-        return Int((min(remaining, total) / total * 100).rounded())
-    }
-
     /// 当前在用的那家额度 ≤20% 弹通知；≤5% 再弹一次。每档每天只发一次，重启也不重复。
     func notifyLowQuota(_ apps: [InvApp]) {
         guard let active = activeKey else { return }
@@ -1389,11 +1451,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if family == "qoder", let primary = qoderPrimary(apps) {
             rows = rows.filter { $0.key == primary }
         }
+        // ZCode 同理：在用 5.3-Flash 时，不该拿已用光的 5.4 来报「额度快用完了」
+        if family == "zcode", let primary = zcodePrimary(apps) {
+            rows = rows.filter { $0.key == primary }
+        }
         let defaults = UserDefaults.standard
         var seen = defaults.stringArray(forKey: LOW_QUOTA_KEY) ?? []
         let day = dayFormat.string(from: Date())
         for app in rows {
-            guard let pct = percent(app), pct <= 20 else { continue }
+            guard let pct = quotaPercent(app), pct <= 20 else { continue }
             let level = pct <= 5 ? "red" : "amber"
             let token = "\(day)|\(app.key)|\(level)"
             guard !seen.contains(token) else { continue }
@@ -1540,40 +1606,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           hasExpiring: hasExpiring) || activeKey != nil {
             if status == nil { status = buildStatusItem() }
             if let key = activeKey {
-                let allRows = (inv?.apps ?? []).filter {
-                    $0.key == key || $0.key.hasPrefix(key + "-")
-                }
-                var rows = allRows
-                if key == "qoder" {
-                    // 判据跟菜单主区 qoderPrimary 同一个入口：桌面端在用的导入账号优先，
-                    // 没有就退回导入账号里第一个有数字的行。QoderWake 卸载后不再生成
-                    // 「qoder」占位行，只认它会导致前台 Qoder 余额显示成「 —」。
-                    let primary = qoderPrimary(inv?.apps ?? []) ?? "qoder"
-                    rows = allRows.filter { $0.key == primary }
-                    if rows.isEmpty { rows = allRows.filter { $0.key == "qoder" } }
-                }
+                // 选哪几行、显示什么字，都走 statusRows / quotaTitle 这两个入口
+                // （--dump 也用它们，报出来的就是这里显示的）
+                let rows = statusRows(key: key, apps: inv?.apps ?? [])
                 if rows.isEmpty {
                     status?.button?.title = " —"
                     setStatusIcon(activePath)
                 } else {
-                    // 额度只能交给系统文字（button.title）：自绘拿不到菜单栏真实颜色。
-                    // 本机实测系统外观偏好是浅色（AppleInterfaceStyle 未设）但菜单栏是黑色
-                    // （macOS 27 的菜单栏自动样式跟壁纸走），而 UIDesignRequiresCompatibility 下
-                    // effectiveAppearance 被固定成浅色——两条路都读不到真实底色，
-                    // 自绘图必然把黑字画到黑底上（2026-11-13、11-25 两次报障）。
-                    // 一家多行（ZCode 双模型）只显示最紧张的那个百分比省横向空间，
-                    // 菜单「额度」区里每个模型仍各占一行，信息不丢。
-                    let pcts = rows.compactMap { percent($0) }
-                    if pcts.count == rows.count {
-                        status?.button?.title = " \(pcts.min() ?? 0)%"
-                        setStatusIcon(activePath ?? rows.first?.app)
-                    } else if let remaining = rows.first?.remaining {
-                        status?.button?.title = " \(fmtAmount(remaining))\(rows.first?.unit ?? "")"
-                        setStatusIcon(activePath ?? rows.first?.app)
-                    } else {
-                        status?.button?.title = " —"
-                        setStatusIcon(activePath ?? rows.first?.app)
-                    }
+                    status?.button?.title = quotaTitle(rows: rows) ?? " —"
+                    setStatusIcon(activePath ?? rows.first?.app)
                 }
             } else if allClaimed(snapshot, running: running, now: Date()) {
                 setStatusCup(filled: true, title: "")
@@ -2036,6 +2077,11 @@ if CommandLine.arguments.contains("--dump") {
     let front = NSWorkspace.shared.frontmostApplication
     var activeKey: String?
     if let id = front?.bundleIdentifier { activeKey = SUPPORTED[id]?.key }
+    // --dump --as zcode：按「前台是这一家」来核对菜单栏数字，不用真的把窗口切过去
+    if let i = CommandLine.arguments.firstIndex(of: "--as"), i + 1 < CommandLine.arguments.count,
+       let forced = SUPPORTED.values.first(where: { $0.key == CommandLine.arguments[i + 1] })?.key {
+        activeKey = forced
+    }
     let hasExpiring = apps.contains {
         guard let days = $0.expires_days, days >= 0 else { return false }
         return days <= 3 && ($0.remaining ?? 0) > 0
@@ -2056,8 +2102,12 @@ if CommandLine.arguments.contains("--dump") {
     print("菜单栏：\(visible ? "显示" : "隐藏")（\(reason)｜当前前台：\(frontName)）")
     let defaultTitle = allClaimed(snapshot, running: false, now: now) ? "（不写字，只显示实心满杯）" : title
     if let key = activeKey {
-        // 在用某家时菜单栏换成它的实时余额，默认那行 3/4 不显示；这里如实说明，别让自检口子说谎
-        print("标题：已切到 \(key) 的实时余额（默认态是 \(defaultTitle)）")
+        // 在用某家时菜单栏换成它的实时余额，默认那行 3/4 不显示。
+        // 选行和文字走 refresh() 同一个入口（statusRows / quotaTitle），这里报的就是屏幕上显示的
+        let rows = statusRows(key: key, apps: apps)
+        let shown = quotaTitle(rows: rows) ?? " —"
+        let names = rows.map(\.name).joined(separator: "、")
+        print("标题：\(shown)  ← \(names.isEmpty ? "\(key) 暂无额度行" : names)（默认态是 \(defaultTitle)）")
     } else {
         print("标题：\(defaultTitle)")
     }
@@ -2075,9 +2125,11 @@ if CommandLine.arguments.contains("--dump") {
             let when = (a.expires?.isEmpty == false) ? "  有效期: \(a.expires!)" : ""
             let state = (a.state_text?.isEmpty == false) ? "  · \(a.state_text!)" : ""
             let earned = "  今日实领: \(fmtAmount(a.today_claimed ?? 0)) 分"
+            // 一家多行时菜单栏只显示「当前在用」那行，这里标出来才核对得了是哪一行
+            let current = a.current == true ? "  【当前在用】" : ""
             if let total = a.total, let remaining = a.remaining {
                 print("  \(a.name)  剩 \(fmtAmount(remaining)) / \(fmtAmount(total)) \(a.unit ?? "")"
-                      + "\(state)  [\(a.note ?? "")]\(when)\(earned)")
+                      + "\(state)  [\(a.note ?? "")]\(when)\(earned)\(current)")
             } else if let s = a.state_text, !s.isEmpty {
                 print("  \(a.name)  \(s)  [\(a.note ?? "")]\(earned)")
             } else if a.quota_known == false {

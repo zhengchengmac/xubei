@@ -98,6 +98,19 @@ else
   bad "今日实领积分读数缺失"
 fi
 
+# ⑦ ZCode 双模型只显示「当前在用」的那个（2026-11-26 使用者切到 5.3-Flash 后，菜单栏还显示 5.4 的 0%）
+#    采集器按最近任务的模型给那行标 current，App 用 zcodePrimary 选行；读不到才回退「更紧张的那个」
+if grep -q "def zcode_current_model" 领积分.py && \
+   grep -q "current=is_current" 领积分.py && \
+   grep -q "func zcodePrimary" Sources/main.swift && \
+   grep -q "func statusRows" Sources/main.swift && \
+   grep -q "func quotaTitle" Sources/main.swift && \
+   [ "$(grep -c 'quotaTitle(rows: rows)' Sources/main.swift)" -ge 2 ]; then
+  ok "ZCode 按当前在用的模型显示；选行与文字是唯一入口，refresh 和 --dump 共用"
+else
+  bad "ZCode 当前行识别缺失，或菜单栏选行/文字不再是唯一入口"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

@@ -189,7 +189,7 @@ def inventory_add(key, name, app, unit="", total=None, remaining=None,
                   quota_known=True, expires="", expires_days=None, note="",
                   stale=False, uid8="", switchable=None,
                   purchased_remaining=None, gifted_remaining=None, basis=None,
-                  state_text=""):
+                  state_text="", current=False):
     row = {"key": key, "name": name, "app": app, "unit": unit,
            "total": _num_or_none(total), "remaining": _num_or_none(remaining),
            "purchased": _num_or_none(purchased), "gifted": _num_or_none(gifted),
@@ -198,6 +198,8 @@ def inventory_add(key, name, app, unit="", total=None, remaining=None,
            "expires_days": _num_or_none(expires_days), "note": note}
     if stale:
         row["stale"] = True
+    if current:
+        row["current"] = True            # 一家多行里「当前在用」的那个：菜单栏显示这一行（ZCode 双模型）
     if state_text:
         row["state_text"] = state_text     # 菜单直接显示「掉登录/没接口/没接 Go」这种短原因
     if key in UNUSABLE:
@@ -2107,6 +2109,7 @@ ZCODE_ONBOARD = HOME / ".zcode" / "v2" / "onboarding-record.json"
 ZCODE_QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
 ZCODE_BALANCE_URL = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance"
 ZCODE_APP = "/Applications/ZCode.app"
+ZCODE_TASKS_DB = HOME / ".zcode" / "v2" / "tasks-index.sqlite"   # ZCode 的任务索引：模型是按任务存的
 ZCODE_VERSION_FALLBACK = "3.14.3"
 
 
@@ -2561,6 +2564,29 @@ def zcode_night_card(claim=False):
     # TODO(2026-11-23)：看到真实 preview 结构后，在这里按 plan_id 领取（先确认是否需要验证码）
 
 
+def zcode_current_model():
+    """ZCode 最近一个任务在用的模型名（取 tasks.model 的最后一段，如 'GLM-5.3-Flash'）。
+    ZCode 没有全局「当前模型」——选择器是按任务存的（tasks.model，形如
+    'account:bigmodel-start-plan/GLM-5.3-Flash'），所以拿「最近更新的那个任务」近似「当前在用」。
+    2026-11-26 使用者切到 5.3-Flash 后菜单栏还显示 5.4 的 0%，就是因为原来按「更紧张的那个」选行。
+    只读打开；任何失败都返回 None——这个判断只决定菜单栏显示哪一行，不能拖累额度读取。"""
+    if not ZCODE_TASKS_DB.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{ZCODE_TASKS_DB}?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute(
+                "select model from tasks where deleted is null or deleted = 0 "
+                "order by updated_at desc limit 1").fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row or not row[0]:
+        return None
+    return str(row[0]).rsplit("/", 1)[-1].strip() or None
+
+
 def inventory_zcode():
     try:
         parts, source = zcode_parts()
@@ -2573,9 +2599,14 @@ def inventory_zcode():
                       expires="名下没有生效中的套餐",
                       note=f"实时读数（{source}）")
         return
+    # 双模型套餐：给「当前在用」的那个模型那行做标记，菜单栏只显示它的百分比。
+    # 匹配用套餐名（GLM-5.3-Flash）对任务模型名的最后一段，不分大小写、按结尾比，
+    # 免得 GLM-5.3 误中 GLM-5.3-Flash；当前模型不在套餐里（或读不到）就一行都不标，菜单栏自己回退。
+    current = (zcode_current_model() or "").lower()
     for n, p in enumerate(parts):
         total, used, remain = p["total"], p["used"], p["remaining"]
         name = f"ZCode {p['name']}" + ("（未生效）" if p.get("pending") else "")
+        is_current = bool(current) and str(p["name"]).lower().endswith(current)
         if p["expires"]:
             when = datetime.fromtimestamp(p["expires"] / 1000)
             expired = when.timestamp() <= time.time()
@@ -2596,7 +2627,8 @@ def inventory_zcode():
                       total=total or None, remaining=remain,
                       purchased=0, gifted=p["total"], used=used,
                       expires=expires, expires_days=days,
-                      note=f"{source}；已用 {_token_amount(int(used))}，剩 {_token_amount(int(remain))}")
+                      note=f"{source}；已用 {_token_amount(int(used))}，剩 {_token_amount(int(remain))}",
+                      current=is_current)
 
 
 DEEPSEEK_KEY_FILE = BASE_DIR / ".deepseek-key"

@@ -35,6 +35,16 @@
 
 ## 变更记录
 
+### 2026-11-26 ZCode 按当前在用的模型显示；菜单栏选行/文字收成唯一入口
+
+- **报障**：使用者已在 ZCode 里切到 GLM-5.3-Flash，菜单栏还显示 5.4 的 `0%`。原因：11-25 的做法是取两个模型里「更紧张的那个」（`pcts.min()`），而 5.4 已用光、5.3-Flash 还剩九成，于是永远显示 5.4。
+- **当前模型从哪读**：ZCode 没有全局「当前模型」，选择器是**按任务**存的——`~/.zcode/v2/tasks-index.sqlite` 的 `tasks.model`（形如 `account:bigmodel-start-plan/GLM-5.3-Flash`）。`zcode_current_model()` 只读打开，取「最近更新的、未删除的任务」的模型名最后一段。`setting.json`、`provider_config.json`、`dev.zcode.app.plist` 里都没有这个状态，别再去那儿找。
+- **采集器**：`inventory_zcode()` 给套餐里对应的那行标 `current: true`（`inventory_add` 新增 `current` 参数）。匹配用套餐名对模型名**按结尾比、不分大小写**，`GLM-5.3` 不会误中 `GLM-5.3-Flash`。读不到就一行都不标；任何失败只返回 `None`，不拖累额度读取。
+- **App**：`InvApp.current`；`zcodePrimary()` 认标记；`statusRows()` 把 ZCode 筛到这一行；该行第二行小字以「当前在用」开头（口径同 Qoder「桌面端在用」）；`splitApps` 让它用光也不折进失效区；`notifyLowQuota` 对 ZCode 也只看这一行。
+- **唯一入口**：新抽出三个全局纯函数 `quotaPercent` / `statusRows` / `quotaTitle`，`refresh()` 和 `--dump` 共用——`--dump` 标题那行现在直接写出会显示的数字和取的是哪一行。新增 `--dump --as zcode`（按「前台是某家」核对，不用真切窗口）。删掉了 `App.percent` 实例方法。
+- **回退**：读不到当前模型时仍显示「最紧张的那个」，和 11-25 行为一致。
+- **验证**：真实数据 `--dump --as zcode` → ` 38% ← ZCode GLM-5.3-Flash`；`--as qoder` / 真实前台 WorkBuddy 不受影响；临时目录模拟「当前模型用光」→ `0%` 且该行留主区、「读不到当前模型」→ 回退 `20%`；`--render-rows` 的 ZCode 行第二行「今日 0 分 · 当前在用 · 有效期到…」完整未截断；冒烟新增闸门 ⑦。
+
 ### 2026-11-25 每家额度行显示今日实领积分
 
 - **改动**：`InvApp` 增加运行时字段 `today_claimed`，`withTodayClaimed()` 每次刷新从台账汇总本机当天的 `grant` / `bonus`，只算单位「分」；Qoder 按 uid 前 8 位分账号，WorkBuddy 沿用 CodeBuddy 流水并在显示层映射。`AppBarRow` 第二行开头固定显示「今日 +N 分」/「今日 0 分」，原有有效期和异常原因接在后面；有效额度行、失效折叠行、`--dump`、`--render-rows` 共用这一口径。
@@ -64,7 +74,7 @@
   - Swift 前台 Qoder 余额改用 `qoderPrimary()` 这个同一入口选行，卸载后不会显示成「 —」；刷新档位按有没有 `qoder` 主行自适应 120 / 15 秒。
 - **已执行卸载（2026-11-25，使用者明确要求不回滚）**：先停三个 QoderWake 进程，再 `rm -rf /Applications/QoderWake CN.app`（343M）与 `~/.qoderwake-cn`（3.7G），`wake_available()` 随之为假。Qoder CN 桌面端、续杯、`~/.qoder-cn` 都没动。
 - **凭据自维护**：`maintain_qoder_credentials()` / `qoder_token_refresh()`。桌面端当前登录的账号**只从 `auth.v1.dat` 同步**（拿它的 refreshToken 去刷会把它踢下线）；其余账号调 `POST /api/v1/deviceToken/refresh`（`drt-` 设备令牌 → 新的 `dt-` / `drt-`，约 30 天，refresh 到 2027-11）。临近到期 10 天内才动、每账号 24 小时最多一次（`.qoder-refresh.json` 节流、0600、不进 git）。认不出桌面端账号时一律不刷，宁可晚一轮。
-- **显示修复（「积分看不到」）**：额度**一律**不画进图片（自绘读不到菜单栏真实底色），统一用 `button.title`；ZCode 双模型只显示最紧张的那个百分比（`pcts.min()`），不再堆叠成图。详见下一条。
+- **显示修复（「积分看不到」）**：额度**一律**不画进图片（自绘读不到菜单栏真实底色），统一用 `button.title`；ZCode 双模型只显示一个百分比，不再堆叠成图（11-25 先取「最紧张的那个」，11-26 起改成「当前在用的那个」，见 11-26 条目）。
 - **验证**：实跑一轮两账号都「今日已领」且无故障文案、盘查只剩两行实时数；2775 用 refreshToken 续到 2026-12-25 并验证新令牌可读余额；2770 走桌面端登录文件同步成功（钥匙串无弹窗卡顿）；`swiftc -typecheck`、`py_compile`、冒烟全过。
 - **边界**：桌面端账号的新鲜度取决于 Qoder 自己续期——使用者长期不开 Qoder 时，续杯会同步不到新令牌，届时打开一次 Qoder 即可（不是「重导凭据」）。另一账号只要 `drt-` 未过期（到 2027-11）就能一直自动续。
 
