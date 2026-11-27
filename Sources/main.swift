@@ -1327,6 +1327,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var activeKey: String?
     var activePath: String?
     var lastBalance: [String: Date] = [:]
+    var lastBalanceAll = Date.distantPast
     var balanceProcess: Process?
     var switchProcess: Process?
     var switching = false
@@ -1373,15 +1374,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         RunLoop.main.add(slow, forMode: .common)
         timer = slow
-        // 余额分级刷新单独用 15 秒 tick：主定时器 60 秒一次，会把
-        // 15/30/120 秒的间隔全稀释成 60 秒（README 的口径与运行时对不上）。
-        // 只在正在使用某家软件时才刷，图标藏起来时不做无谓的网络请求。
+        // 余额刷新单独用 15 秒 tick：主定时器 60 秒一次，会把 15/30/120 秒的间隔全稀释成 60 秒
+        // （README 的口径与运行时对不上）。前台那家 15 秒；所有家每 60 秒整轮刷一遍——
+        // 额度是接口读的，App 没开也照扣，只刷前台会让没打开的那几家停在每天 3 次定时轮。
         let fast = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self, self.activeKey != nil else { return }
-            self.refreshBalance(force: false)
+            guard let self else { return }
+            if Date().timeIntervalSince(self.lastBalanceAll) >= 60 {
+                self.refreshBalanceAll()
+            } else if self.activeKey != nil {
+                self.refreshBalance(force: false)
+            }
         }
         RunLoop.main.add(fast, forMode: .common)
         balanceTimer = fast
+        refreshBalanceAll()
     }
 
     /// 使用者切到哪个受支持的 App，就把菜单栏换成它的剩余百分比
@@ -1422,9 +1428,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !force, let last = lastBalance[key], Date().timeIntervalSince(last) < interval { return }
         lastBalance[key] = Date()
+        runBalanceTask(["--balance", key])
+    }
+
+    /// 所有家整轮刷新：一个 Python 进程读完全部家，避免 9 个进程串行抢 CPU 和锁。
+    /// 不管前台有没有在用某家都跑；前台那家另外按 15 秒档单独刷。
+    func refreshBalanceAll() {
+        guard balanceProcess == nil else { return }
+        lastBalanceAll = Date()
+        runBalanceTask(["--balance-all"])
+    }
+
+    func runBalanceTask(_ args: [String]) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: PYTHON)
-        task.arguments = [SCRIPT, "--balance", key]
+        task.arguments = [SCRIPT] + args
         task.currentDirectoryURL = URL(fileURLWithPath: PROJECT)
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice

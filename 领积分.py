@@ -3124,15 +3124,23 @@ BALANCE_REFRESH = {
 }
 
 
-def refresh_balance(key):
-    """只刷新一家余额，合并进 积分盘查.json，不动其他家的数据。
-    一家可能出多行（ZCode 双桶），逐行按 key 合并。"""
+def refresh_balance(keys):
+    """刷新指定几家余额，合并进 积分盘查.json，不动其他家的数据。
+    一家可能出多行（ZCode 双桶），逐行按 key 合并。
+    keys 传一家是 --balance 单家刷新，传全部就是 --balance-all 整轮刷新：
+    一个进程跑完，只占一把锁、只写一次盘查文件。"""
     global QUIET
     if not acquire_run_lock():
         return 0
     QUIET = True
     INVENTORY.clear()
-    BALANCE_REFRESH[key]()
+    failed = []
+    for key in keys:
+        try:
+            BALANCE_REFRESH[key]()
+        except Exception as e:
+            failed.append(key)
+            log(f"[盘查] {key} 刷新异常：{e}")
     if not INVENTORY:
         return 1
     data = {}
@@ -3144,7 +3152,7 @@ def refresh_balance(key):
     apps = data.get("apps") or []
     # 家族前缀：--balance zcode 要替换 zcode-0 / zcode-1 两行
     def in_family(k):
-        return k == key or k.startswith(key + "-")
+        return any(k == base or k.startswith(base + "-") for base in keys)
     old_by_key = {a.get("key"): a for a in apps if in_family(a.get("key") or "")}
     apps = [a for a in apps if not in_family(a.get("key") or "")]
     for new in INVENTORY:
@@ -3163,7 +3171,7 @@ def refresh_balance(key):
     _write_atomic(INV_FILE, json.dumps(data, ensure_ascii=False, indent=1))
     # 前台刷新也写余额快照（消耗行跟着实时走），但同一家 10 分钟内只记一条
     _flush_ledger_lines(min_gap=600)
-    return 0
+    return 1 if failed and len(failed) == len(keys) else 0
 
 
 if __name__ == "__main__":
@@ -3206,11 +3214,14 @@ if __name__ == "__main__":
                  if fresh.get("expiresAt") else "未知")
         print(f"已写入自持凭据 {WB_STORE.name}（访问令牌有效期到 {until}）；以后不再依赖 CodeBuddy CN。")
         sys.exit(0)
+    if "--balance-all" in sys.argv:
+        # 菜单栏后台刷新用：没打开任何一家时也要实时读，一个进程把所有家读一遍
+        sys.exit(refresh_balance(list(BALANCE_REFRESH)))
     if "--balance" in sys.argv:
         i = sys.argv.index("--balance")
         key = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         if key not in BALANCE_REFRESH:
             print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek", file=sys.stderr)
             sys.exit(2)
-        sys.exit(refresh_balance(key))
+        sys.exit(refresh_balance([key]))
     sys.exit(main())

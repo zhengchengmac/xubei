@@ -111,6 +111,18 @@ else
   bad "ZCode 当前行识别缺失，或菜单栏选行/文字不再是唯一入口"
 fi
 
+# ⑧ 没打开任何受支持 App 时也要实时读额度：后台 60 秒整轮刷一次（2026-11-27）
+#    额度是接口读的，App 没开也照扣；只靠每天 3 次定时轮会晚几小时才发现被消耗
+if grep -Fq 'if "--balance-all" in sys.argv' 领积分.py && \
+   grep -Fq "def refresh_balance(keys)" 领积分.py && \
+   grep -Fq "func refreshBalanceAll()" Sources/main.swift && \
+   grep -Fq 'runBalanceTask(["--balance-all"])' Sources/main.swift && \
+   grep -Fq '>= 60' Sources/main.swift; then
+  ok "后台 60 秒整轮余额刷新在（App 没开也实时读）"
+else
+  bad "后台整轮余额刷新缺失，没打开的 App 会停在每天 3 次定时轮"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
