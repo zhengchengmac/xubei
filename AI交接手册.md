@@ -39,10 +39,11 @@
 
 - **结论先记**：豆包签到接口从网页侧调不通，而且**失败的那一下会作废当天额度**（Magpie 豆包插件 2026-11-20 实测：`POST /alice/ug/campaign/landing/checkin` 回 `710010702`，表面状态不变，之后客户端里点签到弹「当前暂不符合领取条件」，不可回滚）。所以续杯不代签，以后也不要加「试着签一下」的代码。
 - **改动**：`inventory_doubao()` 从「读不到（没找到接口）」改成只读 Magpie 的 `/v1/magpie/quotas`（`provider=doubao`）：`unit=积分` 的窗口当额度，名字以「每日签到」开头的窗口当签到状态。新增 `magpie_quota_windows()` 取全部窗口，原 `magpie_quota_window()` 改为在它之上取单个（同名窗口豆包有多张额度卡，只取第一个会漏）。未签时那一行标「待签到」。台账写 `balance` 快照，消耗行能算日均；`serviceDisplayName` 把 `Doubao` 显示成「豆包工作」。
+- **签过之后自动入账**：`record_doubao_grant()` 只在 Magpie 说「今日已签」、且台账里没有 `doubao-<日期>` 这条时记一条 `grant`。金额 Magpie 不透出（窗口只有 `name/used/remaining/text`），按官方规则记：**周一 400、其余 200**。`grant_id` 带日期，刷新多少次都不重复；同一天先手动补过也不会再记第二条。
 - **口径坑**：Magpie 窗口的 `amount` 是已用、`limit` 是总量（`display` 写的是「107 / 400 积分」），和续杯盘查行的 `remaining` 方向相反，要先 `limit - amount`。`quota_reset_card` 那几条单位是「次」，不进盘查行。
-- **验证**：真实读数——活动赠送额度剩 293/400 分（已用 107），12月25日 16:52 到期，「今日已签 · 连续 1 天」；`py_compile`、`swiftc -typecheck`、冒烟 15 项全过。
+- **验证**：真实读数——活动赠送额度剩 293/400 分（已用 107），12月25日 16:52 到期，「今日已签 · 连续 1 天」；入账四个场景（已记过不重复 / 周五记 200 / 周一记 400 / 同日再调不重复）+ 真实 `--balance doubao` 刷新后台账仍只有 1 笔；`py_compile`、`swiftc -typecheck`、冒烟 16 项全过。
 - **未做**：模拟点客户端（路线一）要辅助功能权限、豆包改版就失效、还有被风控的风险，使用者选了先不做。
-- **对应 commit**：见 git log；**版本**：`v0.33.0`。
+- **对应 commit**：`513df86`（tag `v0.33.0`）；入账逻辑见后一个 commit。
 
 ### 2026-11-27 接入 AutoClaw 与 CodeArts（借 Magpie 已存凭据）
 

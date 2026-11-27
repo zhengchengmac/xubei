@@ -146,6 +146,18 @@ else
   bad "豆包工作出现了代签代码，或只读读数缺失——代签会作废当天额度"
 fi
 
+# ⑪ 豆包在电脑版签过之后，续杯要自动把当日奖励记进台账（今日实领靠它显示）。
+#    金额按官方规则：周一 400、其余 200；grant_id 带日期，同一天只记一条。
+if grep -Fq "def record_doubao_grant" 领积分.py && \
+   grep -Fq "if signed:" 领积分.py && \
+   grep -Fq "record_doubao_grant()" 领积分.py && \
+   grep -Fq 'now.isoweekday() == 1 else 200' 领积分.py && \
+   grep -Fq 'gid = f"doubao-{day}"' 领积分.py; then
+  ok "豆包签到后自动记当日奖励（周一 400 / 其余 200，同一天只记一条）"
+else
+  bad "豆包签到入账逻辑缺失，今日实领会一直显示 0"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

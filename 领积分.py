@@ -2334,6 +2334,36 @@ def inventory_doubao():
                        + ("" if signed else "（去豆包电脑版点一下）"))
     if remain is not None:
         LEDGER_LINES.append(_balance_line("Doubao", credits=remain))
+    if signed:
+        record_doubao_grant()
+
+
+def record_doubao_grant(now=None):
+    """今天在豆包电脑版签过了，就把当日奖励记进台账（今日实领靠它显示）。
+    续杯不代签，只认 Magpie 报的「今日已签」。金额 Magpie 不透出，按官方规则记：
+    周一 400、其余 200。grant_id 带日期，同一天只会记一条，刷新多少次都不重复。"""
+    now = now or datetime.now()
+    day = f"{now:%Y-%m-%d}"
+    gid = f"doubao-{day}"
+    if LEDGER_FILE.exists():
+        for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("grant_id") == gid:
+                return False
+    if any(line.get("grant_id") == gid for line in LEDGER_LINES):
+        return False
+    amount = 400 if now.isoweekday() == 1 else 200
+    LEDGER_LINES.append({
+        "type": "grant", "service": "Doubao", "amount": amount, "unit": "分",
+        "grant_id": gid,
+        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+        "note": "使用者在豆包电脑版签到；金额按官方规则记（周一 400、其余 200）",
+    })
+    log(f"[Doubao] 今日已签到，记 +{amount} 分（{'周一翻倍' if amount == 400 else '每日'}）")
+    return True
 
 
 def inventory_opencode():
