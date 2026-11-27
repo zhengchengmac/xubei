@@ -428,7 +428,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         return byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
     }
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts"] {
         let snaps = snapshots(svc)
         guard let last = snaps.last else { continue }
         // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
@@ -598,7 +598,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -644,7 +644,8 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
         }
     }
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
-                        "minimax": "MiniMax", "codebuddy": "CodeBuddy"]
+                        "minimax": "MiniMax", "codebuddy": "CodeBuddy",
+                        "autoclaw": "AutoClaw", "codearts": "CodeArts"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0
@@ -1303,6 +1304,9 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     // 这份积分现在由 WorkBuddy 提供（CodeBuddy CN 已于 2026-11-25 卸载，同一账号同一套分）：
     // 切到 WorkBuddy 时显示它自己的图标 + 同一份余额，不再停在杯子上。
     "com.tencent.workbuddy.mac": ("codebuddy", "/Applications/WorkBuddy.app"),
+    // AutoClaw / CodeArts 的登录和刷新由 Magpie 独占，续杯只读它存好的 access
+    "com.zhipuai.autoclaw2": ("autoclaw", "/Applications/AutoClaw2.app"),
+    "com.huawei.codearts.agent": ("codearts", "/Users/eric/Downloads/CodeArts Agent.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。

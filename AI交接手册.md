@@ -35,6 +35,16 @@
 
 ## 变更记录
 
+### 2026-11-27 接入 AutoClaw 与 CodeArts（借 Magpie 已存凭据）
+
+- **为什么借 Magpie**：两家的登录与令牌刷新都由 Magpie 插件独占，refresh token 是一次性的——续杯自己再登录一次就会把 Magpie 踢下线（插件 README 明写共享会互相签出）。所以续杯只读 `~/.config/magpie/plugin-auth.json` 里的 access，不登录、不刷新、不写回。
+- **签到**：AutoClaw 走 `POST /autoclaw-proxy/proxy/autoclaw-task-complete {task_id: daily_signin}`（先查 task-list，已完成就跳过），+200 积分/天；CodeArts 走 `GET /v1/ops/delivery?channel=IDE` 找 `type=USER_LOGIN` 且标题含「签到/每日」的活动，`POST /v1/ops/claim {campaignId, channel:IDE}`，需要时再 `POST /v1/ops/confirm`，+100 积分/天。
+- **余额**：取 Magpie 的 `GET http://127.0.0.1:3425/v1/magpie/quotas` 里对应窗口（AutoClaw「积分余额」、CodeArts「总积分」），口径与 Magpie 卡片一致；同时写 `balance` 快照进台账，消耗行能算日均。
+- **踩过的坑**：华为签名必须补 URI 尾斜杠、查询串 RFC3986 排序编码、带 `x-sdk-content-sha256`/`x-security-token`；`host` 只参与签名不能显式发；snap-access 还要求未签名的 `Agent-Type: PromptCenter` 与 `X-Language: zh-cn`，缺一个就 400。urllib 会自动补未签名头，所以改用 `http.client` 精确控制。
+- **边界**：CodeArts 的华为临时凭据约 2 小时过期，续杯无法自己续（也不能碰一次性 refresh token），过期时该行写「等 Magpie 刷新」；AutoClaw access 约 24 小时。CodeArts 签到接口是非官方接口（Magpie 插件 README 自己声明可能违反华为云服务条款）。
+- **验证**：真实账号跑通——AutoClaw 签到 +200 积分、CodeArts 领取 +100 积分（当日第二次跑均正确回「已签到」）；余额 AutoClaw 20196 积分、CodeArts 899.38/900；`py_compile`、`swiftc -typecheck`、冒烟 14 项全过。
+- **对应 commit**：见 git log；**版本**：`v0.32.0`。
+
 ### 2026-11-27 没打开任何 App 时也实时刷新额度
 
 - **问题**：Swift 的 15 秒 tick 里 `guard activeKey != nil`，没打开任何受支持 App 时整段刷新停掉，额度只靠每天 10:01 / 15:01 / 20:01 三轮定时轮更新。使用者用 Magpie 在后台消耗模型额度，菜单要几小时后才反映。

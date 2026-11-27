@@ -123,6 +123,18 @@ else
   bad "后台整轮余额刷新缺失，没打开的 App 会停在每天 3 次定时轮"
 fi
 
+# ⑨ AutoClaw / CodeArts 只读 Magpie 已存凭据，不许自己登录或刷新（一次性 refresh token 会互相踢下线）
+if grep -Fq "def collect_autoclaw" 领积分.py && \
+   grep -Fq "def collect_codearts" 领积分.py && \
+   grep -Fq "def magpie_auth" 领积分.py && \
+   ! grep -Fq "refreshShared" 领积分.py && \
+   grep -Fq '"autoclaw": inventory_autoclaw' 领积分.py && \
+   grep -Fq '"codearts": inventory_codearts' 领积分.py; then
+  ok "AutoClaw / CodeArts 走 Magpie 已存凭据（不登录、不刷新令牌）"
+else
+  bad "AutoClaw / CodeArts 采集器缺失，或出现了自己刷新令牌的代码"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

@@ -13,6 +13,7 @@ CodeBuddy 读 CodeBuddyExtension 的明文登录文件直连签到接口（积�
 import base64
 import fcntl
 import hashlib
+import hmac
 import gzip
 import html as html_lib
 import json
@@ -2331,6 +2332,352 @@ def inventory_opencode():
                        "OpenCode Go 订阅限额（接口只给百分比）")
 
 
+# ---------------------------------------------------------------- AutoClaw / CodeArts（只读 Magpie 已存凭据）
+# 两家的登录和 token 刷新都由 Magpie 的插件独占：刷新令牌是一次性的，
+# 续杯再登录一次就会把 Magpie 踢下线（插件 README 明写「共享会互相签出」）。
+# 所以这里只读 Magpie 存好的 access token，用它直接调官方接口——
+# 不登录、不刷新、不写回。access 过期了就如实说「等 Magpie 刷新」，等它一刷自动恢复。
+MAGPIE_AUTH = HOME / ".config" / "magpie" / "plugin-auth.json"
+MAGPIE_GATEWAY = "http://127.0.0.1:3425"
+
+AUTOCLAW_CN_HOST = "https://autoglm-api.zhipuai.cn"
+AUTOCLAW_GLOBAL_HOST = "https://autoglm-api.autoglm.ai"
+AUTOCLAW_APP_ID = "100003"
+AUTOCLAW_APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
+AUTOCLAW_PRODUCT = "autoclaw"
+AUTOCLAW_CN_CHANNEL = "AutoClaw26"
+AUTOCLAW_CN_VERSION = "2.1.0"
+
+
+def magpie_auth(provider):
+    """Magpie 存的那一家的登录记录（只读）。缺文件/缺记录都抛一句人话。"""
+    if not MAGPIE_AUTH.exists():
+        raise RuntimeError("没找到 Magpie 的登录记录，先在 Magpie 里登录一次")
+    try:
+        data = json.loads(MAGPIE_AUTH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Magpie 登录记录读不了（{e}）")
+    rec = data.get(provider)
+    if not isinstance(rec, dict) or not rec.get("access"):
+        raise RuntimeError(f"Magpie 里没有 {provider} 的登录，先在 Magpie 里登录一次")
+    return rec
+
+
+def magpie_access_left(rec):
+    """access 还剩多少小时。Magpie 存的是毫秒或秒级时间戳。"""
+    exp = rec.get("expires") or 0
+    ts = exp / 1000 if exp > 1e12 else exp
+    return (ts - time.time()) / 3600 if ts else None
+
+
+def autoclaw_headers(token):
+    """AutoClaw 桌面端的业务头：X-Auth-Sign 是 md5(APP_ID&时间戳&APP_KEY)。"""
+    ts = str(int(time.time()))
+    sign = hashlib.md5(f"{AUTOCLAW_APP_ID}&{ts}&{AUTOCLAW_APP_KEY}".encode()).hexdigest()
+    return {
+        "Content-Type": "application/json", "Accept": "*/*",
+        "User-Agent": f"AutoClaw/{AUTOCLAW_CN_VERSION} (mac-arm64)",
+        "X-Version": AUTOCLAW_CN_VERSION, "X-Tm": "mac",
+        "X-Product": AUTOCLAW_PRODUCT, "X-Auth-Appid": AUTOCLAW_APP_ID,
+        "X-Auth-TimeStamp": ts, "X-Auth-Sign": sign,
+        "X-Lang": "zh-CN", "X-Channel": AUTOCLAW_CN_CHANNEL,
+        "Authorization": f"Bearer {token}",
+    }
+
+
+def autoclaw_api(host, path, token, method="GET", body=None):
+    code, _, data = http(f"{host}{path}", method=method,
+                         headers=autoclaw_headers(token), body=body, timeout=20)
+    if code in (401, 403):
+        raise RuntimeError("Magpie 的 AutoClaw 登录已过期，等它刷新（或打开 Magpie 刷新一次额度）")
+    if code != 200:
+        raise RuntimeError(f"{path} 返回 HTTP {code}")
+    return data if isinstance(data, dict) else {}
+
+
+def inventory_autoclaw():
+    """盘查行：积分余额取 Magpie 报的同一个数，口径和它的卡片一致。"""
+    try:
+        rec = magpie_auth("autoclaw-cn")
+    except RuntimeError as e:
+        inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
+                      quota_known=False, state_text="没登录", note=str(e))
+        return
+    try:
+        bal = magpie_quota_window("autoclaw-cn", "积分余额")
+    except Exception as e:
+        bal = None
+        log(f"[AutoClaw] Magpie 额度读不到：{e}")
+    left = magpie_access_left(rec)
+    if bal is None:
+        inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
+                      quota_known=False, note="余额读不到（Magpie 没给出积分余额）",
+                      state_text="读不到")
+        return
+    amount = bal.get("balance")
+    unit = bal.get("unit") or "积分"
+    runs_out = bal.get("runsOutAt")
+    expires, days = "接口未提供有效期", None
+    if runs_out:
+        try:
+            when = datetime.fromisoformat(str(runs_out).replace("Z", "+00:00")).astimezone()
+            expires, days = f"最低余额 {_cn_date(f'{when:%Y-%m-%d %H:%M}')} 到期", \
+                            (when - datetime.now(timezone.utc)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            pass
+    inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
+                  unit=unit, total=None, remaining=amount,
+                  quota_known=False, expires=expires, expires_days=days,
+                  note=f"Magpie 同一账号 · 余额 {_token_amount(int(amount)) if amount else 0} {unit}"
+                       + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
+    if amount is not None:
+        LEDGER_LINES.append(_balance_line("AutoClaw", credits=amount))
+
+
+def collect_autoclaw():
+    """AutoClaw 每日签到：先看任务状态，未签才去完成（接口幂等）。"""
+    try:
+        rec = magpie_auth("autoclaw-cn")
+    except RuntimeError as e:
+        return {"name": "AutoClaw", "state": "error", "detail": str(e)}
+    token = rec["access"]
+    try:
+        tasks = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-list", token)
+        items = tasks.get("data") or []
+        task = next((t for t in items if isinstance(t, dict) and t.get("task_id") == "daily_signin"), None)
+        status = str((task or {}).get("status") or "")
+        if status == "completed":
+            log("[AutoClaw] 今日已签到")
+            return {"name": "AutoClaw", "state": "already", "detail": "今日已签到"}
+        r = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-complete",
+                         token, method="POST",
+                         body={"task_id": "daily_signin", "source_id": AUTOCLAW_PRODUCT})
+    except RuntimeError as e:
+        return {"name": "AutoClaw", "state": "error", "detail": str(e)}
+    except Exception as e:
+        return {"name": "AutoClaw", "state": "error", "detail": human_error(e, "AutoClaw")}
+    data = r.get("data") or {}
+    if not data.get("success"):
+        return {"name": "AutoClaw", "state": "error",
+                "detail": f"签到没成功（{str(r)[:60]}）"}
+    if data.get("already_completed"):
+        return {"name": "AutoClaw", "state": "already", "detail": "今日已签到"}
+    got = data.get("reward_points") or 0
+    streak = data.get("continuous_days")
+    log(f"[AutoClaw] 签到成功 +{got} 积分" + (f"，连续 {streak} 天" if streak else ""))
+    LEDGER_LINES.append({
+        "type": "grant", "service": "AutoClaw", "amount": int(got),
+        "unit": "分", "grant_id": f"autoclaw-{datetime.now():%Y-%m-%d}",
+        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+    })
+    inventory_autoclaw()
+    return {"name": "AutoClaw", "state": "claimed",
+            "detail": f"签到成功 +{got} 积分" + (f"（连续 {streak} 天）" if streak else "")}
+
+
+def magpie_quota_window(provider, window_name):
+    """从 Magpie 的 /v1/magpie/quotas 里取某家某个窗口。只读本机接口。"""
+    code, _, data = http(f"{MAGPIE_GATEWAY}/v1/magpie/quotas", timeout=20)
+    if code != 200 or not isinstance(data, dict):
+        raise RuntimeError(f"Magpie 额度接口 HTTP {code}")
+    for it in data.get("data") or []:
+        if not isinstance(it, dict) or it.get("provider") != provider:
+            continue
+        for w in it.get("windows") or []:
+            if isinstance(w, dict) and w.get("name") == window_name:
+                return w
+    return None
+
+
+def inventory_codearts():
+    """盘查行：CodeArts 总积分取 Magpie 报的同一个数。"""
+    try:
+        rec = magpie_auth("codearts")
+    except RuntimeError as e:
+        inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+                      quota_known=False, state_text="没登录", note=str(e))
+        return
+    try:
+        total = magpie_quota_window("codearts", "总积分")
+    except Exception as e:
+        total = None
+        log(f"[CodeArts] Magpie 额度读不到：{e}")
+    left = magpie_access_left(rec)
+    if total is None:
+        inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+                      quota_known=False, note="余额读不到（Magpie 没给出总积分）",
+                      state_text="读不到")
+        return
+    amount = total.get("amount")
+    limit = total.get("limit")
+    expires, days = "接口未提供有效期", None
+    reset = total.get("resetsAt")
+    if reset:
+        try:
+            when = datetime.fromisoformat(str(reset).replace("Z", "+00:00")).astimezone()
+            expires = f"本月额度 {_cn_date(f'{when:%Y-%m-%d %H:%M}')} 重置"
+            days = (when - datetime.now(timezone.utc)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            pass
+    remain = (limit - amount) if isinstance(limit, (int, float)) and isinstance(amount, (int, float)) else None
+    inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+                  unit="分", total=limit, remaining=remain,
+                  purchased=0, gifted=limit, used=amount,
+                  quota_known=False, expires=expires, expires_days=days,
+                  note=f"Magpie 同一账号 · 已用 {amount or 0} / {limit or '?'} 分"
+                       + (f" · 凭据剩 {left:.1f} 小时" if left is not None else ""))
+    if remain is not None:
+        LEDGER_LINES.append(_balance_line("CodeArts", credits=remain))
+
+
+def _codearts_cred(rec):
+    """Magpie 存的 CodeArts access 是一个 JSON 串（AK/SK/security token）。"""
+    raw = rec.get("access")
+    cred = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(cred, dict) or not cred.get("access_key_id"):
+        raise RuntimeError("Magpie 存的 CodeArts 凭据格式不对，在 Magpie 里重新登录一次")
+    return cred
+
+
+def _codearts_snap_host(cred):
+    # Magpie 插件按凭据里的 station 选接入点，国内站就是 snap-access 那个域名
+    station = str(cred.get("station") or "mainland")
+    return "https://snap-access.cn-north-4.myhuaweicloud.com" if station == "mainland" \
+        else "https://snap-access.ap-southeast-1.myhuaweicloud.com"
+
+
+def _codearts_signed_headers(cred, method, url, body):
+    """华为云 AK/SK 签名（SDK-HMAC-SHA256），照 Magpie 插件的 signRequestHuawei 逐行复刻：
+    URI 结尾补斜杠、查询串按 RFC3986 排序编码、签名头含 x-sdk-content-sha256 与 x-security-token。"""
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(url)
+    uri = parsed.path or "/"
+    if not uri.endswith("/"):
+        uri += "/"
+
+    def rfc3986(s):
+        return urllib.parse.quote(s, safe="~") \
+            .replace("!", "%21").replace("'", "%27").replace("(", "%28") \
+            .replace(")", "%29").replace("*", "%2A")
+
+    pairs = sorted(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    query = "&".join(f"{rfc3986(k)}={rfc3986(v)}" for k, v in pairs)
+
+    stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    payload_hash = hashlib.sha256(body or b"").hexdigest()
+
+    signed = {"host": parsed.netloc, "x-sdk-date": stamp,
+              "x-sdk-content-sha256": payload_hash,
+              "x-security-token": cred.get("security_token") or ""}
+    if method.upper() != "GET":
+        signed["content-type"] = "application/json"
+    names = sorted(signed)
+    canonical_headers = "\n".join(f"{k}:{signed[k]}" for k in names)
+    canonical_request = "\n".join([method.upper(), uri, query, canonical_headers, "",
+                                   ";".join(names), payload_hash])
+    string_to_sign = "SDK-HMAC-SHA256\n" + stamp + "\n" + \
+        hashlib.sha256(canonical_request.encode()).hexdigest()
+    signature = hmac.new(cred["secret_access_key"].encode(),
+                         string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    headers = {k: v for k, v in signed.items() if k != "host"}   # host 只参与签名，不显式发送
+    headers["Authorization"] = (f"SDK-HMAC-SHA256 Access={cred['access_key_id']},"
+                                f"SignedHeaders={';'.join(names)},Signature={signature}")
+    # snap-access 路由要求的固定头（不参与签名，缺了服务端回 400）
+    headers["Agent-Type"] = "PromptCenter"
+    headers["X-Language"] = "zh-cn"
+    return headers
+
+
+def _codearts_request(cred, method, path, payload=None):
+    """用 http.client 精确控制请求头：只发签名里列出的那几个。
+    urllib 会自动补 User-Agent / Content-Type / Accept-Encoding，华为会因「未签名头」拒签。"""
+    import http.client
+    body = json.dumps(payload).encode() if payload is not None else b""
+    host = _codearts_snap_host(cred)
+    parsed = urllib.parse.urlsplit(host)
+    url = f"{host}{path}"
+    headers = _codearts_signed_headers(cred, method, url, body)
+    conn = http.client.HTTPSConnection(parsed.netloc, timeout=20)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", parsed.netloc)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        if body:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body if body else None)
+        resp = conn.getresponse()
+        code = resp.status
+        raw = resp.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    if code in (401, 403):
+        raise RuntimeError("Magpie 的 CodeArts 临时凭据过期了，等 Magpie 刷新（或打开 Magpie 刷新一次额度）")
+    if code != 200:
+        raise RuntimeError(f"{path} 返回 HTTP {code}")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f"{path} 返回的不是 JSON")
+
+
+def collect_codearts():
+    """CodeArts 每日签到：列出活动 → 领取 USER_LOGIN → 需要时确认。"""
+    try:
+        rec = magpie_auth("codearts")
+        cred = _codearts_cred(rec)
+        listed = _codearts_request(cred, "GET", "/v1/ops/delivery?channel=IDE")
+    except RuntimeError as e:
+        return {"name": "CodeArts", "state": "error", "detail": str(e)}
+    except Exception as e:
+        return {"name": "CodeArts", "state": "error", "detail": human_error(e, "CodeArts")}
+    items = (listed.get("data") or {}).get("items") or []
+    daily = [it for it in items if isinstance(it, dict)
+             and str(it.get("type") or "") == "USER_LOGIN"
+             and re.search(r"签到|每日", str(it.get("title") or ""))]
+    if not daily:
+        return {"name": "CodeArts", "state": "none", "detail": "当前没有每日领取活动"}
+    claimed, got = 0, 0
+    for it in daily:
+        status = str(it.get("status") or "")
+        if status in ("CLAIMED", "CONFIRMED", "CONSUMED"):
+            continue
+        if it.get("claimable") is False:
+            continue
+        cid = it.get("campaignId") or it.get("campaign_id") or it.get("id")
+        if cid in (None, ""):
+            continue
+        try:
+            r = _codearts_request(cred, "POST", "/v1/ops/claim",
+                                  {"campaignId": cid, "channel": "IDE"})
+        except RuntimeError as e:
+            return {"name": "CodeArts", "state": "error", "detail": str(e)}
+        except Exception as e:
+            return {"name": "CodeArts", "state": "error", "detail": human_error(e, "CodeArts")}
+        data = r.get("data") or {}
+        if data.get("id") is not None:
+            try:
+                _codearts_request(cred, "POST", "/v1/ops/confirm", {"campaignId": cid})
+            except Exception as e:
+                log(f"[CodeArts] 领取确认失败：{e}")
+        credit = data.get("benefitAmount") or it.get("benefitAmount") or 0
+        claimed += 1
+        got += int(credit or 0)
+        if credit:
+            LEDGER_LINES.append({
+                "type": "grant", "service": "CodeArts", "amount": int(credit),
+                "unit": "分", "grant_id": f"codearts-{cid}-{datetime.now():%Y-%m-%d}",
+                "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+            })
+    if claimed == 0:
+        log("[CodeArts] 今日已签到")
+        return {"name": "CodeArts", "state": "already", "detail": "今日已领取"}
+    log(f"[CodeArts] 领取成功 {claimed} 项 +{got} 分")
+    inventory_codearts()
+    return {"name": "CodeArts", "state": "claimed", "detail": f"领取成功 +{got} 分"}
+
+
 def zcode_secret():
     """ZCode 本机凭据的兜底密钥（抄 CreditDaddy）：SHA256("zcode-credential-fallback:<平台>:<home>:<用户名>")。"""
     user = os.environ.get("USER") or HOME.name
@@ -2898,7 +3245,8 @@ def scan_free_models():
     return out
 
 
-LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax", "codebuddy": "CodeBuddy"}
+LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax", "codebuddy": "CodeBuddy",
+                "autoclaw": "AutoClaw", "codearts": "CodeArts"}
 
 
 def _merge_last_numbers(new, old):
@@ -3087,6 +3435,18 @@ def main():
         items.append({"name": "WorkBuddy", "state": "error", "detail": say})
         inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                       note=f"余额读不到（{say}）")
+    try:
+        items.append(collect_autoclaw())
+    except Exception as e:
+        say = human_error(e, "AutoClaw")
+        log(f"[AutoClaw] {say}（原始：{e}）")
+        items.append({"name": "AutoClaw", "state": "error", "detail": say})
+    try:
+        items.append(collect_codearts())
+    except Exception as e:
+        say = human_error(e, "CodeArts")
+        log(f"[CodeArts] {say}（原始：{e}）")
+        items.append({"name": "CodeArts", "state": "error", "detail": say})
     finally:
         if started_wake:
             quit_wake()
@@ -3094,6 +3454,8 @@ def main():
     inventory_zcode()
     zcode_night_card()
     inventory_deepseek()
+    inventory_autoclaw()
+    inventory_codearts()
     # 纯只读的余额盘查偶发抖动：等一秒重试一次。各 inventory_* 失败时写「读不到」、
     # 成功时按 key 覆盖同一行，所以重跑是安全的；领取链路一律不重试
     # （MiniMax 的 refresh token 一次性，重复消费会把账号踢下线）。
@@ -3121,6 +3483,8 @@ BALANCE_REFRESH = {
     "opencode": inventory_opencode,
     "zcode": inventory_zcode,       # 双桶套餐会出两行（zcode-0 / zcode-1）
     "deepseek": inventory_deepseek,
+    "autoclaw": inventory_autoclaw,
+    "codearts": inventory_codearts,
 }
 
 
@@ -3221,7 +3585,7 @@ if __name__ == "__main__":
         i = sys.argv.index("--balance")
         key = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         if key not in BALANCE_REFRESH:
-            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek", file=sys.stderr)
+            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek|autoclaw|codearts", file=sys.stderr)
             sys.exit(2)
         sys.exit(refresh_balance([key]))
     sys.exit(main())
