@@ -428,7 +428,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         return byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
     }
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao"] {
         let snaps = snapshots(svc)
         guard let last = snaps.last else { continue }
         // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
@@ -616,7 +616,11 @@ func appFamily(_ key: String) -> (String, Int) {
 /// 台账里的 service 名是历史键，改了就切断趋势，所以只在显示时映射成现在的 App 名。
 /// CodeBuddy CN 2026-11-25 已卸载，签到改由 WorkBuddy 提供（同一账号同一套分）。
 func serviceDisplayName(_ svc: String) -> String {
-    svc == "CodeBuddy" ? "WorkBuddy" : svc
+    switch svc {
+    case "CodeBuddy": return "WorkBuddy"
+    case "Doubao": return "豆包工作"
+    default: return svc
+    }
 }
 
 /// 每家今天实际领到的积分：只认台账里单位是分的 grant / bonus，按本机日期归天。
@@ -645,7 +649,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     }
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
-                        "autoclaw": "AutoClaw", "codearts": "CodeArts"]
+                        "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0

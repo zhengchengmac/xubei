@@ -2273,10 +2273,67 @@ def opencode_go_key():
     return None
 
 
+def magpie_quota_windows(provider):
+    """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口）。"""
+    code, _, data = http(f"{MAGPIE_GATEWAY}/v1/magpie/quotas", timeout=20)
+    if code != 200 or not isinstance(data, dict):
+        raise RuntimeError(f"Magpie 额度接口 HTTP {code}")
+    for it in data.get("data") or []:
+        if isinstance(it, dict) and it.get("provider") == provider:
+            return [w for w in (it.get("windows") or []) if isinstance(w, dict)]
+    return []
+
+
+def magpie_quota_window(provider, window_name):
+    return next((w for w in magpie_quota_windows(provider) if w.get("name") == window_name), None)
+
+
 def inventory_doubao():
-    """豆包的 cookie 被 Chromium 加密，解密要碰钥匙串；只为如实标注「没接口」。"""
-    inventory_add("doubao", "Doubao", "/Applications/DoubaoWork.app",
-                  note="余额读不到（没找到接口）", state_text="没接口")
+    """豆包工作：只读。登录和签到都在 Magpie 的豆包插件里，续杯不碰凭据。
+    签到接口从网页侧调会被拒（710010702），而且失败那一下会作废当天额度，
+    所以这里只显示「今日签没签」，不代签——没签时去豆包电脑版点一下。"""
+    try:
+        windows = magpie_quota_windows("doubao")
+    except Exception as e:
+        inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
+                      quota_known=False, note=f"读不到（Magpie 没在运行：{e}）"[:120],
+                      state_text="Magpie 没开")
+        return
+    if not windows:
+        inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
+                      quota_known=False, note="读不到（Magpie 里还没登录豆包工作）",
+                      state_text="没登录")
+        return
+    quota = next((w for w in windows if w.get("unit") == "积分"), None)
+    signin = next((w for w in windows if (w.get("name") or "").startswith("每日签到")), None)
+    signin_text = (signin.get("name") or "").strip("每日签到（）")
+    if quota is None:
+        inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
+                      quota_known=False, note=f"Magpie 没给出积分余额 · {signin_text}",
+                      state_text="没额度")
+        return
+    amount, limit = quota.get("amount"), quota.get("limit")
+    remain = (limit - amount) if isinstance(limit, (int, float)) and isinstance(amount, (int, float)) else None
+    expires, days = "接口未提供有效期", None
+    if quota.get("runsOutAt"):
+        try:
+            when = datetime.fromisoformat(str(quota["runsOutAt"]).replace("Z", "+00:00")).astimezone()
+            expires = f"{quota.get('name') or '活动额度'} {_cn_date(f'{when:%Y-%m-%d %H:%M}')} 到期"
+            days = (when - datetime.now(timezone.utc)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            pass
+    signed = signin is not None and "已签" in signin_text
+    state = "" if signed else "待签到"
+    inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
+                  unit="分", total=limit, remaining=remain,
+                  purchased=0, gifted=limit, used=amount,
+                  quota_known=False, expires=expires, expires_days=days,
+                  state_text=state,
+                  note=f"Magpie 同一账号 · {quota.get('name') or '额度'} {amount}/{limit} 分 · "
+                       f"{signin_text or '签到状态未知'}"
+                       + ("" if signed else "（去豆包电脑版点一下）"))
+    if remain is not None:
+        LEDGER_LINES.append(_balance_line("Doubao", credits=remain))
 
 
 def inventory_opencode():
@@ -2473,20 +2530,6 @@ def collect_autoclaw():
     inventory_autoclaw()
     return {"name": "AutoClaw", "state": "claimed",
             "detail": f"签到成功 +{got} 积分" + (f"（连续 {streak} 天）" if streak else "")}
-
-
-def magpie_quota_window(provider, window_name):
-    """从 Magpie 的 /v1/magpie/quotas 里取某家某个窗口。只读本机接口。"""
-    code, _, data = http(f"{MAGPIE_GATEWAY}/v1/magpie/quotas", timeout=20)
-    if code != 200 or not isinstance(data, dict):
-        raise RuntimeError(f"Magpie 额度接口 HTTP {code}")
-    for it in data.get("data") or []:
-        if not isinstance(it, dict) or it.get("provider") != provider:
-            continue
-        for w in it.get("windows") or []:
-            if isinstance(w, dict) and w.get("name") == window_name:
-                return w
-    return None
 
 
 def inventory_codearts():
@@ -3246,7 +3289,7 @@ def scan_free_models():
 
 
 LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax", "codebuddy": "CodeBuddy",
-                "autoclaw": "AutoClaw", "codearts": "CodeArts"}
+                "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao"}
 
 
 def _merge_last_numbers(new, old):

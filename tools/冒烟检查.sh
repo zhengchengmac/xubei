@@ -135,6 +135,17 @@ else
   bad "AutoClaw / CodeArts 采集器缺失，或出现了自己刷新令牌的代码"
 fi
 
+# ⑩ 豆包工作只读：签到接口从网页侧调会被拒（710010702）且失败那一下会作废当天额度，
+#    所以绝不代签——只从 Magpie 读额度和「今日签没签」，没签时提醒去豆包电脑版点
+if grep -Fq "def inventory_doubao" 领积分.py && \
+   grep -Fq 'magpie_quota_windows("doubao")' 领积分.py && \
+   ! grep -qE "def collect_doubao|campaign/landing/checkin|item/reward/claim" 领积分.py && \
+   grep -Fq '"Doubao": return "豆包工作"' Sources/main.swift; then
+  ok "豆包工作只读（不代签），额度与签到状态取自 Magpie"
+else
+  bad "豆包工作出现了代签代码，或只读读数缺失——代签会作废当天额度"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
