@@ -737,6 +737,14 @@ func blinkPeriod(for ratio: Double) -> TimeInterval {
     max(0.3, min(2.4, 2.4 / (1 + min(max(ratio, 0), 1) * 8)))
 }
 
+/// 闪烁相位挂全局时钟：行每 15/60 秒被整行重建，实例 timer 会相位归零，
+/// 视觉上就"不动"。以时间戳起点 + 周期取模，任何时刻渲染都能摆到正确相位。
+func blinkPhase(burnAt: Date, ratio: Double, now: Date) -> Bool {
+    let period = blinkPeriod(for: ratio) * 2
+    let elapsed = now.timeIntervalSince(burnAt)
+    return elapsed.truncatingRemainder(dividingBy: period) < period / 2
+}
+
 /// 前台是某一家时，状态项该看盘查里的哪几行。
 /// refresh() 和 --dump 共用这一个入口，两边的选行判据不会漂移。
 func statusRows(key: String, apps: [InvApp]) -> [InvApp] {
@@ -1043,7 +1051,7 @@ final class ProgressBarView: NSView {
 final class AppBarRow: NSView {
     private var app: InvApp
     private let rowWidth: CGFloat
-    private var nameLabel: NSTextField?
+    private var blinkViews: [NSView] = []   // 图标 + 名称 + 数值：消耗中整组同步闪烁
     private var blinkTimer: Timer?
 
     init(app: InvApp, width: CGFloat) {
@@ -1070,24 +1078,26 @@ final class AppBarRow: NSView {
     private func stopBlinking() {
         blinkTimer?.invalidate()
         blinkTimer = nil
-        nameLabel?.alphaValue = 1
+        blinkViews.forEach { $0.alphaValue = 1 }
+        blinkViews = []
     }
 
-    private func startBlinking(_ ratio: Double) {
-        guard let label = nameLabel else { return }
+    private func startBlinking(_ ratio: Double, burnAt: Date) {
+        // 相位用 burnAt + 周期取模算，不跟行重建走；timer 只负责把下一拍摆到正确状态
+        let applyPhase = { [weak self] in
+            guard let self else { return }
+            let bright = blinkPhase(burnAt: burnAt, ratio: ratio, now: Date())
+            self.blinkViews.forEach { $0.alphaValue = bright ? 1 : 0.35 }
+        }
+        applyPhase()
         let period = blinkPeriod(for: ratio)
-        var bright = true
-        let timer = Timer(timeInterval: period / 2, repeats: true) { [weak self, weak label] _ in
-            guard let self, let label else { return }
+        let timer = Timer(timeInterval: period / 2, repeats: true) { [weak self] _ in
+            guard let self else { return }
             if !isBurning(self.app) {
                 self.stopBlinking()
                 return
             }
-            bright.toggle()
-            NSAnimationContext.beginGrouping()
-            NSAnimationContext.current.duration = period / 2
-            label.animator().alphaValue = bright ? 1 : 0.35
-            NSAnimationContext.endGrouping()
+            applyPhase()
         }
         RunLoop.main.add(timer, forMode: .common)
         blinkTimer = timer
@@ -1108,6 +1118,7 @@ final class AppBarRow: NSView {
             iv.image = icon
             iv.alphaValue = dead ? 0.45 : 1
             addSubview(iv)
+            blinkViews.append(iv)
         }
         let label = NSTextField(labelWithString: app.name)
         label.font = .systemFont(ofSize: 13, weight: .medium)
@@ -1120,10 +1131,7 @@ final class AppBarRow: NSView {
         let nameW = min(NAME_COL_W, max(120, barW - valueW - 6))
         label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: nameW, height: 18)
         addSubview(label)
-        nameLabel = label
-        if !dead, isBurning(app), let ratio = app.burn_ratio {
-            startBlinking(ratio)
-        }
+        blinkViews.append(label)
 
         let value = NSTextField(labelWithAttributedString: valueStr)
         value.alignment = .right
@@ -1131,6 +1139,11 @@ final class AppBarRow: NSView {
         value.frame = NSRect(x: GRID_TEXT_X + nameW, y: 25,
                              width: barW - nameW, height: 18)
         addSubview(value)
+        blinkViews.append(value)
+        if !dead, isBurning(app), let ratio = app.burn_ratio,
+           let at = app.burn_at, let burnAt = parseStamp(at) {
+            startBlinking(ratio, burnAt: burnAt)
+        }
 
         var detail = ""
         var detailColor = NSColor.secondaryLabelColor
@@ -1407,6 +1420,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastBalance: [String: Date] = [:]
     var lastBalanceAll = Date.distantPast
     var balanceProcess: Process?
+    var menubarBlinkTimer: Timer?   // 前台那家正在消耗时，菜单栏图标同步闪烁
+    var frontmostBurnAt: String?    // 菜单栏闪烁的相位基准：当前消耗中那家的 burn_at
     var switchProcess: Process?
     var switching = false
 
@@ -1587,6 +1602,35 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             image.isTemplate = true
             status?.button?.image = image
         }
+        status?.button?.alphaValue = 1
+    }
+
+    /// 前台那家正在消耗时，菜单栏图标同步闪烁（相位同样挂全局时钟）：
+    /// 不开菜单也能看出"此刻正在扣哪家的额度"。停耗 120 秒后由 refresh 恢复常亮。
+    func updateMenubarBlink(apps: [InvApp]) {
+        let burning = activeKey.flatMap { key in
+            statusRows(key: key, apps: apps).first(where: { isBurning($0) })
+        }
+        guard let app = burning, let ratio = app.burn_ratio,
+              let at = app.burn_at, let burnAt = parseStamp(at) else {
+            menubarBlinkTimer?.invalidate()
+            menubarBlinkTimer = nil
+            frontmostBurnAt = nil
+            status?.button?.alphaValue = 1
+            return
+        }
+        frontmostBurnAt = at
+        // 相位挂全局时钟；timer 只翻转 alpha，"还在不在消耗"由每次 refresh 重新判定
+        status?.button?.alphaValue = blinkPhase(burnAt: burnAt, ratio: ratio, now: Date()) ? 1 : 0.35
+        if menubarBlinkTimer == nil {
+            let timer = Timer(timeInterval: blinkPeriod(for: ratio) / 2, repeats: true) { [weak self] _ in
+                guard let button = self?.status?.button else { return }
+                guard let self, let at = self.frontmostBurnAt, let burnAt = parseStamp(at) else { return }
+                button.alphaValue = blinkPhase(burnAt: burnAt, ratio: ratio, now: Date()) ? 1 : 0.35
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            menubarBlinkTimer = timer
+        }
     }
 
     /// 今日进度这一项：没领齐是空心杯 + 数字；全部领齐是实心杯、不写字
@@ -1719,6 +1763,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 setStatusCup(filled: false, title: title)
             }
             if !menuOpen { rebuildMenu() }
+            updateMenubarBlink(apps: inv?.apps ?? [])
             refreshBalance()
         } else if let item = status, !menuOpen {
             // 菜单开着时先不摘：正在看的菜单被抽走比多挂 60 秒更难受，关掉后下一拍再摘

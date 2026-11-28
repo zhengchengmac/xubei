@@ -185,16 +185,20 @@ else
   bad "不足 1% 仍会被四舍五入成 0%，误导为已经用光"
 fi
 
-# ⑭ 正在消耗的名称闪烁：Python 必须用近期余额下降算速度，Swift 必须只闪名称且速度越快周期越短。
+# ⑭ 正在消耗的整行闪烁：图标 + 名称 + 数值同步闪，相位挂全局时钟（行重建不归零）；
+#    前台那家正在消耗时菜单栏图标也同步闪。数据过期 120 秒自动停。
 if grep -Fq "def _recent_burn_ratio" 领积分.py && \
    grep -Fq 'new["burn_ratio"] = burn' 领积分.py && \
    grep -Fq "func isBurning" Sources/main.swift && \
    grep -Fq "func blinkPeriod" Sources/main.swift && \
-   grep -Fq "private func startBlinking" Sources/main.swift && \
-   grep -Fq "label.animator().alphaValue" Sources/main.swift; then
-  ok "消耗中名称按速度闪烁（只闪名称，数据过期自动停）"
+   grep -Fq "func blinkPhase" Sources/main.swift && \
+   grep -Fq "private var blinkViews" Sources/main.swift && \
+   grep -Fq "blinkViews.append(label)" Sources/main.swift && \
+   grep -Fq "blinkViews.append(value)" Sources/main.swift && \
+   grep -Fq "func updateMenubarBlink" Sources/main.swift; then
+  ok "消耗中整行（图标+名称+数值）同步闪烁，菜单栏图标同步；过期自动停"
 else
-  bad "消耗中名称闪烁逻辑缺失，或没有按速度调节周期"
+  bad "整行闪烁或菜单栏同步缺失，或没有按速度调节周期"
 fi
 
 # ⑮ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
