@@ -160,6 +160,22 @@ else
   bad "豆包签到入账逻辑缺失，今日实领会一直显示 0"
 fi
 
+# ⑫ 已领结果必须在余额盘查前落盘：否则盘查一崩，领取成功也会丢台账。
+#    落盘后还要清空内存，后面 write_status 再刷一次不能把同一批写两遍。
+if "$PY" - <<'PY'
+from pathlib import Path
+s = Path("领积分.py").read_text(encoding="utf-8")
+flush = s[s.index("def _flush_ledger_lines"):s.index("# ---------------------------------------------------------------- Kimi")]
+main = s[s.index("def main():"):]
+assert "LEDGER_LINES.clear()" in flush, "落盘后没有清空内存，会重复写"
+assert main.index("_flush_ledger_lines()") < main.index("inventory_kimi()"), "领取结果没有在余额盘查前落盘"
+PY
+then
+  ok "领取结果先落盘、落盘后清空内存（盘查再崩也不丢已领积分）"
+else
+  bad "领取结果落盘时机或内存清理缺失，会重现已领积分丢台账"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

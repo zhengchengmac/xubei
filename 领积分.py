@@ -2106,6 +2106,8 @@ def _flush_ledger_lines(min_gap=0):
         with open(LEDGER_FILE, "a", encoding="utf-8") as f:
             for line in out:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    # 落盘后清空内存：调用方可能还会继续盘查、再写一次状态，不能把同一批行重复落两遍
+    LEDGER_LINES.clear()
 
 
 # ---------------------------------------------------------------- Kimi / ZCode 余额（只读，不签到）
@@ -3528,6 +3530,8 @@ def main():
     finally:
         if started_wake:
             quit_wake()
+    # 领取结果先落盘：后面的余额盘查再出问题，也不能把已经领到的积分卡在内存里
+    _flush_ledger_lines()
     inventory_kimi()
     inventory_zcode()
     zcode_night_card()
