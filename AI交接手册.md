@@ -35,6 +35,13 @@
 
 ## 变更记录
 
+### 2026-11-28 AutoClaw 登录活跃奖励自动入账（使用者在客户端看到每日 +300）
+
+- **发现**：流水里有两笔不同的每日发放——任务签到 200（`daily_signin`，annual 钱包）和「每日签到奖励」300（`activity_id=autoclaw_checkin_daily`，campaign 钱包）。300 之前由使用者每晚在客户端登录时领到；触发点是 `POST /userapi/v1/user-info`（device_id 取 token 的 JWT claim）。
+- **关键坑**：user-info **必须带官方桌面端指纹**——`AutoClaw20` 渠道 / `2.2.0` / `win-x64`——否则 `code=0` 但服务端不发奖励（Magpie 插件作者五账号实测）。金额不写死，按 `GET /agent-assetmgr/api/v1/ledgers_std?...wallet_scope=campaign` 流水里当天北京时间、`credit`、`wallet_scope=campaign` 的条目逐条入台账（`grant_id=autoclaw-ledger-<流水id>`）；任务签到的 annual 流水不在其中，不会重复记账。user-info 幂等。
+- **验证**：今天真实入账 +1800（300 每日奖励 + 1500 新用户第 2/7 天）；重复跑两次流水条目不重复；`py_compile`、冒烟 18 项、手册体检全过。
+- **对应 commit**：`2ffd38f`（tag `v0.35.0`）。
+
 ### 2026-11-28 正在消耗额度的 Agent 名称按速度闪烁
 
 - **需求**：菜单里正在消耗积分/额度的那一家，名称闪烁；消耗越快，闪得越快。
@@ -73,13 +80,5 @@
 - **口径**：前台 15 秒（Kimi 30 秒、装 Wake 时 Qoder 120 秒）不变；整轮 60 秒始终跑，不看前台有没有在用某家（只在前台时刷会让其他没打开的家停在每天 3 次）。整轮刷新是一个 Python 进程读完全部家，不是 9 个进程，只占一把 `.run.lock`；台账快照仍按同一家 10 分钟节流。
 - **验证**：`py_compile`、`swiftc -typecheck`、冒烟 13 项全过；未打开任何受支持 App 时观察 `积分盘查.json` 的 `updated_at` 每分钟更新。
 - **对应 commit**：`d3aee68`（tag `v0.31.0`）。
-
-### 2026-11-26 全面体检：修台账快照两处回归、Qoder 文案改「已领过（每天 10:00 刷新）」
-
-- **快照只在 Wake 账号匹配时写**（`inventory_qoder_accounts()` 里 `if a["uid"] == _wake_uid()`）：卸载 QoderWake 后 `_wake_uid()` 恒空，**两个账号的余额快照一条都不落**，消耗行冻结在卸载当天。改为每个导入账号各记一条。
-- **快照节流键只按 service**（`_flush_ledger_lines()` 的 `last_bal[service]`）：Qoder 双账号同一轮各写一条时，先写的更新键、后写的被 600 秒去重跳过——台账里 2770 的快照一条都没有。键改成 `service + "\0" + account`，同家不同账号各算各的节流。
-- **「今日已领」文案误导**：活动场次每天 10:00（UTC+8）刷新，10 点前那笔 `CLAIMED` 是昨天的场次。文案改成「已领过（每天 10:00 刷新）」，`qoder_direct_verdict` 的判据词同步改成「已领过」；文档补上定时排程（10:01 / 15:01 / 20:01）与 10:00 刷新的对应关系。
-- **清理最后一个 `datetime.utcfromtimestamp`**（MiniMax expires_at，1725 行）：换 `fromtimestamp(tz=timezone.utc)`，`py_compile -W error::DeprecationWarning` 全绿。
-- **体检结论**：Qoder「今日已领」判据与排程自洽，没有漏领（今天场次 10:01 那轮正常领取）；8 家 `--balance` 实跑全过；台账 grant/bonus 的日期解析、分账号统计（`withTodayClaimed`）核对无误；菜单树 16 项分组无重复入口；渲染图「今日 +N 分」排版完整。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->
