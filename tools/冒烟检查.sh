@@ -197,6 +197,18 @@ else
   bad "消耗中名称闪烁逻辑缺失，或没有按速度调节周期"
 fi
 
+# ⑮ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
+#    任务签到（annual 钱包）的 200 由独立的 grant_id 记账，不会在活动流水里重复入账。
+if grep -Fq "def _autoclaw_active_call" 领积分.py && \
+   grep -Fq '"X-Channel": "AutoClaw20"' 领积分.py && \
+   grep -Fq 'AutoClaw/2.2.0 (win-x64)' 领积分.py && \
+   grep -Fq 'e.get("wallet_scope") != "campaign"' 领积分.py && \
+   grep -Fq 'f"autoclaw-ledger-{e' 领积分.py; then
+  ok "AutoClaw 登录活跃奖励带官方指纹触发，campaign 流水去重入账"
+else
+  bad "AutoClaw 活跃奖励触发或去重缺失：指纹不对不发奖励，annual 流水会重复记账"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

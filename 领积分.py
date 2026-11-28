@@ -2489,6 +2489,123 @@ def autoclaw_api(host, path, token, method="GET", body=None):
     return data if isinstance(data, dict) else {}
 
 
+def _jwt_claim(token, name):
+    """不校验签名，只取自己账号 JWT 里的字段（device_id 在登录时写进 token）。"""
+    try:
+        payload = str(token).split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get(name)
+    except (IndexError, ValueError):
+        return None
+
+
+def _autoclaw_active_call(token, device_id):
+    """触发「登录领积分」类活跃奖励。服务端只在官方桌面端指纹下记录活跃事件：
+    AutoClaw20 / 2.2.0 / win-x64，缺这个指纹 code=0 但不发奖励（插件作者实测）。"""
+    ts = str(int(time.time()))
+    headers = {
+        "Content-Type": "application/json", "Accept": "*/*",
+        "User-Agent": "AutoClaw/2.2.0 (win-x64)", "X-Version": "2.2.0",
+        "X-Tm": "win-x64", "X-Product": AUTOCLAW_PRODUCT,
+        "X-Auth-Appid": AUTOCLAW_APP_ID, "X-Auth-TimeStamp": ts,
+        "X-Auth-Sign": hashlib.md5(f"{AUTOCLAW_APP_ID}&{ts}&{AUTOCLAW_APP_KEY}".encode()).hexdigest(),
+        "X-Lang": "zh-CN", "X-Channel": "AutoClaw20",
+        "Authorization": f"Bearer {token}",
+    }
+    code, _, data = http("https://autoglm-api.zhipuai.cn/userapi/v1/user-info",
+                         method="POST", headers=headers,
+                         body={"source_id": AUTOCLAW_PRODUCT, "device_id": device_id},
+                         timeout=20)
+    if code in (401, 403):
+        raise RuntimeError("Magpie 的 AutoClaw 登录已过期，等它刷新（或打开 Magpie 刷新一次额度）")
+    if code != 200:
+        raise RuntimeError(f"user-info 返回 HTTP {code}")
+    env = data if isinstance(data, dict) else {}
+    if env.get("code") not in (0, None):
+        raise RuntimeError(f"user-info 未确认（code={env.get('code')}）")
+    return env
+
+
+def _autoclaw_campaign_credits(token):
+    """活动钱包流水里的当日 credit（>0）。返回 [{id, amount, occurred_at, activity_id, event_type}]；
+    读不到时抛 RuntimeError，不把「查不到」伪装成「没有奖励」。"""
+    code, _, data = http(
+        "https://autoglm-api.zhipuai.cn/agent-assetmgr/api/v1/ledgers_std"
+        f"?biz_app_id={AUTOCLAW_PRODUCT}&page_size=200&wallet_scope=campaign",
+        headers=autoclaw_headers(token), timeout=20)
+    if code in (401, 403):
+        raise RuntimeError("Magpie 的 AutoClaw 登录已过期，等它刷新（或打开 Magpie 刷新一次额度）")
+    if code != 200:
+        raise RuntimeError(f"活动流水返回 HTTP {code}")
+    env = data if isinstance(data, dict) else {}
+    if env.get("code") not in (0, None) or not isinstance(env.get("data"), dict):
+        raise RuntimeError(f"活动流水未确认（code={env.get('code')}）")
+    entries = env["data"].get("entries") or []
+    tz = timezone(timedelta(hours=8))          # 服务端按北京时间发奖励
+    today = datetime.now(tz).date()
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or e.get("mutation_type") != "credit":
+            continue
+        if e.get("wallet_scope") != "campaign":   # 任务签到的钱包是 annual，只有活动钱包才是活跃奖励
+            continue
+        try:
+            amount = int(float(e.get("amount") or 0))
+        except (TypeError, ValueError):
+            continue
+        if amount <= 0:
+            continue
+        occurred = e.get("occurred_at") or ""
+        try:
+            day = datetime.fromisoformat(occurred).astimezone(tz).date()
+        except ValueError:
+            continue
+        if day != today:
+            continue
+        md = e.get("metadata") or {}
+        eid = str(e.get("id") or md.get("activity_id") or occurred)
+        out.append({"id": eid, "amount": amount, "occurred_at": occurred,
+                    "activity_id": str(md.get("activity_id") or ""),
+                    "event_type": str(md.get("event_type") or "")})
+    return out
+
+
+def _collect_autoclaw_active(rec, token):
+    """触发并核对「登录领积分」类活跃奖励，并把当日流水中台账还没有的条目补记进台账。
+    返回 (detail_suffix, state_hint)；state_hint 是 claimed / already / none。"""
+    device_id = _jwt_claim(token, "device_id") or _jwt_claim(rec.get("refresh"), "device_id") or ""
+    _autoclaw_active_call(token, device_id)
+    entries = _autoclaw_campaign_credits(token)
+    # 去重基准是台账里已有的 grant_id：流水里"已领过"的条目也要补进台账，否则今日实领算不准
+    existing = set()
+    if LEDGER_FILE.exists():
+        for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            existing.add(d.get("grant_id"))
+    fresh, day_sum = [], 0
+    for e in entries:
+        day_sum += e["amount"]
+        gid = f"autoclaw-ledger-{e['id']}"
+        if gid in existing or any(line.get("grant_id") == gid for line in LEDGER_LINES):
+            continue
+        fresh.append(e)
+        LEDGER_LINES.append({
+            "type": "grant", "service": "AutoClaw", "amount": e["amount"], "unit": "分",
+            "grant_id": gid,
+            "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+            "note": "AutoClaw 活跃奖励（活动流水自动入账）",
+        })
+        log(f"[AutoClaw] 活跃奖励入账 +{e['amount']}（{e['activity_id'] or e['event_type'] or 'campaign'}）")
+    if fresh:
+        return f"｜活跃奖励 +{sum(e['amount'] for e in fresh)}", "claimed"
+    if day_sum > 0:
+        return f"｜活跃奖励已领过（今日累计 +{day_sum}）", "already"
+    return "｜活跃奖励没有可领", "none"
+
+
 def inventory_autoclaw():
     """盘查行：积分余额取 Magpie 报的同一个数，口径和它的卡片一致。"""
     try:
@@ -2529,44 +2646,56 @@ def inventory_autoclaw():
 
 
 def collect_autoclaw():
-    """AutoClaw 每日签到：先看任务状态，未签才去完成（接口幂等）。"""
+    """AutoClaw 每日两笔：task-complete 的每日签到（+200），加 user-info 触发的
+    登录活跃奖励（每日签到奖励 + 新用户 1~7 天，金额按活动流水实际到账）。"""
     try:
         rec = magpie_auth("autoclaw-cn")
+        token = rec["access"]
     except RuntimeError as e:
         return {"name": "AutoClaw", "state": "error", "detail": str(e)}
-    token = rec["access"]
+    sign_detail, sign_state = "", "already"
     try:
         tasks = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-list", token)
         items = tasks.get("data") or []
         task = next((t for t in items if isinstance(t, dict) and t.get("task_id") == "daily_signin"), None)
-        status = str((task or {}).get("status") or "")
-        if status == "completed":
-            log("[AutoClaw] 今日已签到")
-            return {"name": "AutoClaw", "state": "already", "detail": "今日已签到"}
-        r = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-complete",
-                         token, method="POST",
-                         body={"task_id": "daily_signin", "source_id": AUTOCLAW_PRODUCT})
+        if str((task or {}).get("status") or "") == "completed":
+            log("[AutoClaw] 每日签到已签过")
+        else:
+            r = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-complete",
+                             token, method="POST",
+                             body={"task_id": "daily_signin", "source_id": AUTOCLAW_PRODUCT})
+            data = r.get("data") or {}
+            if not data.get("success") and not data.get("already_completed"):
+                sign_detail = f"｜签到没成功（{str(r)[:40]}）"
+                sign_state = "error"
+            elif data.get("already_completed"):
+                log("[AutoClaw] 每日签到已签过")
+            else:
+                got = data.get("reward_points") or 0
+                streak = data.get("continuous_days")
+                log(f"[AutoClaw] 每日签到成功 +{got} 积分" + (f"，连续 {streak} 天" if streak else ""))
+                sign_state = "claimed"
+                LEDGER_LINES.append({
+                    "type": "grant", "service": "AutoClaw", "amount": int(got),
+                    "unit": "分", "grant_id": f"autoclaw-{datetime.now():%Y-%m-%d}",
+                    "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                })
     except RuntimeError as e:
         return {"name": "AutoClaw", "state": "error", "detail": str(e)}
     except Exception as e:
         return {"name": "AutoClaw", "state": "error", "detail": human_error(e, "AutoClaw")}
-    data = r.get("data") or {}
-    if not data.get("success"):
-        return {"name": "AutoClaw", "state": "error",
-                "detail": f"签到没成功（{str(r)[:60]}）"}
-    if data.get("already_completed"):
-        return {"name": "AutoClaw", "state": "already", "detail": "今日已签到"}
-    got = data.get("reward_points") or 0
-    streak = data.get("continuous_days")
-    log(f"[AutoClaw] 签到成功 +{got} 积分" + (f"，连续 {streak} 天" if streak else ""))
-    LEDGER_LINES.append({
-        "type": "grant", "service": "AutoClaw", "amount": int(got),
-        "unit": "分", "grant_id": f"autoclaw-{datetime.now():%Y-%m-%d}",
-        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-    })
+    # 活跃奖励独立于签到：签到已签过也要触发（服务端幂等，重复调用不重复发放）
+    try:
+        active_detail, active_state = _collect_autoclaw_active(rec, token)
+    except RuntimeError as e:
+        return {"name": "AutoClaw", "state": "error", "detail": str(e)}
+    except Exception as e:
+        return {"name": "AutoClaw", "state": "error", "detail": human_error(e, "AutoClaw")}
     inventory_autoclaw()
-    return {"name": "AutoClaw", "state": "claimed",
-            "detail": f"签到成功 +{got} 积分" + (f"（连续 {streak} 天）" if streak else "")}
+    states = [sign_state, active_state]
+    state = "claimed" if "claimed" in states else ("error" if "error" in states else "already")
+    sign_text = f"每日签到 +200" if sign_state == "claimed" else "每日签到已签过"
+    return {"name": "AutoClaw", "state": state, "detail": sign_text + active_detail}
 
 
 def inventory_codearts():
