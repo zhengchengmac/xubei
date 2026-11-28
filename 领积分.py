@@ -2703,7 +2703,7 @@ def inventory_codearts():
     try:
         rec = magpie_auth("codearts")
     except RuntimeError as e:
-        inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+        inventory_add("codearts", "CodeArts", "/Applications/CodeArts Agent.app",
                       quota_known=False, state_text="没登录", note=str(e))
         return
     try:
@@ -2713,7 +2713,7 @@ def inventory_codearts():
         log(f"[CodeArts] Magpie 额度读不到：{e}")
     left = magpie_access_left(rec)
     if total is None:
-        inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+        inventory_add("codearts", "CodeArts", "/Applications/CodeArts Agent.app",
                       quota_known=False, note="余额读不到（Magpie 没给出总积分）",
                       state_text="读不到")
         return
@@ -2729,7 +2729,7 @@ def inventory_codearts():
         except (ValueError, TypeError):
             pass
     remain = (limit - amount) if isinstance(limit, (int, float)) and isinstance(amount, (int, float)) else None
-    inventory_add("codearts", "CodeArts", "/Users/eric/Downloads/CodeArts Agent.app",
+    inventory_add("codearts", "CodeArts", "/Applications/CodeArts Agent.app",
                   unit="分", total=limit, remaining=remain,
                   purchased=0, gifted=limit, used=amount,
                   quota_known=False, expires=expires, expires_days=days,

@@ -1393,7 +1393,7 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.tencent.workbuddy.mac": ("codebuddy", "/Applications/WorkBuddy.app"),
     // AutoClaw / CodeArts 的登录和刷新由 Magpie 独占，续杯只读它存好的 access
     "com.zhipuai.autoclaw2": ("autoclaw", "/Applications/AutoClaw2.app"),
-    "com.huawei.codearts.agent": ("codearts", "/Users/eric/Downloads/CodeArts Agent.app"),
+    "com.huawei.codearts.agent": ("codearts", "/Applications/CodeArts Agent.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。
