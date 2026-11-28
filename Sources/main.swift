@@ -1203,6 +1203,7 @@ final class AppBarRow: NSView {
         detailField.lineBreakMode = .byTruncatingTail
         detailField.frame = NSRect(x: GRID_TEXT_X, y: 11, width: barW, height: 12)
         addSubview(detailField)
+        blinkViews.append(detailField)
 
         var fractions: [(Double, NSColor, NSColor)] = []
         if dead {
@@ -1234,6 +1235,7 @@ final class AppBarRow: NSView {
         let bar = ProgressBarView(frame: NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 5),
                                   segments: fractions)
         addSubview(bar)
+        blinkViews.append(bar)
     }
 
     required init?(coder: NSCoder) { fatalError() }

@@ -195,10 +195,12 @@ if grep -Fq "def _recent_burn_ratio" 领积分.py && \
    grep -Fq "private var blinkViews" Sources/main.swift && \
    grep -Fq "blinkViews.append(label)" Sources/main.swift && \
    grep -Fq "blinkViews.append(value)" Sources/main.swift && \
+   grep -Fq "blinkViews.append(detailField)" Sources/main.swift && \
+   grep -Fq "blinkViews.append(bar)" Sources/main.swift && \
    grep -Fq "func updateMenubarBlink" Sources/main.swift; then
-  ok "消耗中整行（图标+名称+数值）同步闪烁，菜单栏图标同步；过期自动停"
+  ok "消耗中整行（图标+名称+数值+小字+进度条）同步闪烁，菜单栏图标同步；过期自动停"
 else
-  bad "整行闪烁或菜单栏同步缺失，或没有按速度调节周期"
+  bad "整行闪烁缺少小字或进度条，或菜单栏同步缺失"
 fi
 
 # ⑮ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
