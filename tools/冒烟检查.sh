@@ -176,6 +176,15 @@ else
   bad "领取结果落盘时机或内存清理缺失，会重现已领积分丢台账"
 fi
 
+# ⑬ 正数但不足 1% 显示「<1%」，不能四舍五入成 0% 让使用者误以为已经用光。
+if grep -Fq "func quotaPercentText" Sources/main.swift && \
+   grep -Fq 'return "<1%"' Sources/main.swift && \
+   grep -Fq "func addPercent" Sources/main.swift; then
+  ok "不足 1% 显示为 <1%（真正的 0 才显示 0%）"
+else
+  bad "不足 1% 仍会被四舍五入成 0%，误导为已经用光"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

@@ -703,13 +703,24 @@ func zcodePrimary(_ apps: [InvApp]) -> String? {
     })?.key
 }
 
-/// 一行的剩余百分比：有周期总量（或接口直接给 %）才算得出；
+/// 一行的剩余比例：有周期总量（或接口直接给 %）才算得出；
 /// 接口只给当前余额的（Trae / MiniMax）返回 nil，那种显示「N 分」，不编百分比。
-func quotaPercent(_ app: InvApp) -> Int? {
-    if app.unit == "%" { return Int((app.remaining ?? 0).rounded()) }
+func quotaRatio(_ app: InvApp) -> Double? {
+    if app.unit == "%" { return max(0, min((app.remaining ?? 0) / 100, 1)) }
     let total = app.basis ?? app.total ?? 0
     guard total > 0, let remaining = app.remaining else { return nil }
-    return Int((min(remaining, total) / total * 100).rounded())
+    return max(0, min(remaining / total, 1))
+}
+
+func quotaPercent(_ app: InvApp) -> Int? {
+    quotaRatio(app).map { Int(($0 * 100).rounded()) }
+}
+
+/// 正数但不足 1% 时显示「<1%」，不要四舍五入成 0%——0% 会让使用者误以为已经用光。
+func quotaPercentText(_ ratio: Double) -> String {
+    let pct = max(0, min(ratio, 1)) * 100
+    if pct > 0, pct < 1 { return "<1%" }
+    return String(format: "%.0f%%", pct)
 }
 
 /// 前台是某一家时，状态项该看盘查里的哪几行。
@@ -743,10 +754,10 @@ func quotaTitle(rows: [InvApp]) -> String? {
     // （macOS 27 的菜单栏自动样式跟壁纸走），而 UIDesignRequiresCompatibility 下
     // effectiveAppearance 被固定成浅色——两条路都读不到真实底色，
     // 自绘图必然把黑字画到黑底上（2026-11-13、11-25 两次报障）。
-    let pcts = rows.compactMap { quotaPercent($0) }
-    if pcts.count == rows.count {
+    let ratios = rows.compactMap { quotaRatio($0) }
+    if ratios.count == rows.count {
         // 多行只留一个数字省横向空间：取最紧张的那个；菜单「额度」区里每行仍各占一行
-        return " \(pcts.min() ?? 0)%"
+        return " \(quotaPercentText(ratios.min() ?? 0))"
     }
     if let remaining = rows.first?.remaining {
         return " \(fmtAmount(remaining))\(rows.first?.unit ?? "")"
@@ -1196,6 +1207,15 @@ final class AppBarRow: NSView {
         func add(_ s: String, _ a: [NSAttributedString.Key: Any]) {
             out.append(NSAttributedString(string: s, attributes: a))
         }
+        func addPercent(_ ratio: Double) {
+            let text = quotaPercentText(ratio)
+            if text == "<1%" {
+                add(text, big)
+            } else {
+                add(String(text.dropLast()), big)
+                add("%", dim)
+            }
+        }
         if let days = app.expires_days, days < 0 {
             add("已过期", [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
                           .foregroundColor: NSColor.secondaryLabelColor])
@@ -1213,12 +1233,10 @@ final class AppBarRow: NSView {
             return out.finalize()
         }
         if unit == "%" {
-            add(String(format: "%.0f", remaining), big)
-            add("%", dim)
+            addPercent((app.remaining ?? 0) / 100)
         } else if let total = denom, total > 0 {
             let pct = max(0, min(remaining / total, 1))
-            add(String(format: "%.0f", pct * 100), big)
-            add("%", dim)
+            addPercent(pct)
             add(" · ", dim)
             add("\(fmtAmount(remaining)) / \(fmtAmount(total))", strong)
             add(" \(unit)", dim)
