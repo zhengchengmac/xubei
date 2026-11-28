@@ -87,6 +87,8 @@ struct InvApp: Codable {
     var state_text: String? = nil  // 菜单里直接显示的短原因：掉登录 / 没接口 / 没接 Go / 用不了
     var usable: Bool? = nil        // false=余额还有但实际跑不了任务，折进失效区
     var current: Bool? = nil       // 一家多行里「当前在用」的那个（ZCode 双模型，采集器按最近任务标的）
+    var burn_ratio: Double? = nil  // 近期消耗速度：当前余额每小时下降比例（0=没在消耗）
+    var burn_at: String? = nil     // 这次消耗读数的时间（ISO8601），超过 120 秒自动停闪
 }
 
 struct Credential: Codable {
@@ -723,6 +725,18 @@ func quotaPercentText(_ ratio: Double) -> String {
     return String(format: "%.0f%%", pct)
 }
 
+/// 只有最近 120 秒内确实出现余额下降，才算“正在消耗”。
+func isBurning(_ app: InvApp, now: Date = Date()) -> Bool {
+    guard let ratio = app.burn_ratio, ratio > 0,
+          let at = app.burn_at, let seen = parseStamp(at) else { return false }
+    return now.timeIntervalSince(seen) <= 120
+}
+
+/// 消耗越快，名字闪烁周期越短：最慢 2.4 秒一轮，最快 0.3 秒一轮。
+func blinkPeriod(for ratio: Double) -> TimeInterval {
+    max(0.3, min(2.4, 2.4 / (1 + min(max(ratio, 0), 1) * 8)))
+}
+
 /// 前台是某一家时，状态项该看盘查里的哪几行。
 /// refresh() 和 --dump 共用这一个入口，两边的选行判据不会漂移。
 func statusRows(key: String, apps: [InvApp]) -> [InvApp] {
@@ -1029,6 +1043,8 @@ final class ProgressBarView: NSView {
 final class AppBarRow: NSView {
     private var app: InvApp
     private let rowWidth: CGFloat
+    private var nameLabel: NSTextField?
+    private var blinkTimer: Timer?
 
     init(app: InvApp, width: CGFloat) {
         self.app = app
@@ -1037,16 +1053,48 @@ final class AppBarRow: NSView {
         render()
     }
 
+    deinit {
+        blinkTimer?.invalidate()
+    }
+
     /// 菜单开着时只重画这一行自己的内容，不动菜单结构
     /// （整张重建会把手指底下的菜单项抽走，2026-10-16 踩过）
     func update(_ app: InvApp) {
         guard app.key == self.app.key else { return }
         self.app = app
+        stopBlinking()
         subviews.forEach { $0.removeFromSuperview() }
         render()
     }
 
+    private func stopBlinking() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        nameLabel?.alphaValue = 1
+    }
+
+    private func startBlinking(_ ratio: Double) {
+        guard let label = nameLabel else { return }
+        let period = blinkPeriod(for: ratio)
+        var bright = true
+        let timer = Timer(timeInterval: period / 2, repeats: true) { [weak self, weak label] _ in
+            guard let self, let label else { return }
+            if !isBurning(self.app) {
+                self.stopBlinking()
+                return
+            }
+            bright.toggle()
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = period / 2
+            label.animator().alphaValue = bright ? 1 : 0.35
+            NSAnimationContext.endGrouping()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        blinkTimer = timer
+    }
+
     private func render() {
+        stopBlinking()
         let width = rowWidth
         let barW = width - GRID_TEXT_X - GRID_RIGHT
         // 过期/用完/上次读数/读不到的行整体弱化：图标变淡、名称和数值退到次要灰，不再抢眼
@@ -1072,6 +1120,10 @@ final class AppBarRow: NSView {
         let nameW = min(NAME_COL_W, max(120, barW - valueW - 6))
         label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: nameW, height: 18)
         addSubview(label)
+        nameLabel = label
+        if !dead, isBurning(app), let ratio = app.burn_ratio {
+            startBlinking(ratio)
+        }
 
         let value = NSTextField(labelWithAttributedString: valueStr)
         value.alignment = .right

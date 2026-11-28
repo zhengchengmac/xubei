@@ -185,6 +185,18 @@ else
   bad "不足 1% 仍会被四舍五入成 0%，误导为已经用光"
 fi
 
+# ⑭ 正在消耗的名称闪烁：Python 必须用近期余额下降算速度，Swift 必须只闪名称且速度越快周期越短。
+if grep -Fq "def _recent_burn_ratio" 领积分.py && \
+   grep -Fq 'new["burn_ratio"] = burn' 领积分.py && \
+   grep -Fq "func isBurning" Sources/main.swift && \
+   grep -Fq "func blinkPeriod" Sources/main.swift && \
+   grep -Fq "private func startBlinking" Sources/main.swift && \
+   grep -Fq "label.animator().alphaValue" Sources/main.swift; then
+  ok "消耗中名称按速度闪烁（只闪名称，数据过期自动停）"
+else
+  bad "消耗中名称闪烁逻辑缺失，或没有按速度调节周期"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

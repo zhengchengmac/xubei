@@ -3570,6 +3570,25 @@ BALANCE_REFRESH = {
 }
 
 
+def _recent_burn_ratio(new, old, now):
+    """近期消耗速度：用相邻两次剩余额度的下降比例，折算成“当前余额每小时消耗多少”。
+    只认 30~120 秒内的真实下降；额度上涨、刷新中断或读数缺失都不算正在消耗。"""
+    if not old:
+        return 0.0
+    try:
+        prev = float(old.get("remaining"))
+        cur = float(new.get("remaining"))
+        seen = datetime.fromisoformat(str(old.get("observed_at") or "").replace("Z", "+00:00"))
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        elapsed = (now - seen).total_seconds()
+    except (TypeError, ValueError):
+        return 0.0
+    if prev <= 0 or cur >= prev or not 30 <= elapsed <= 120:
+        return 0.0
+    return min(1.0, (prev - cur) / prev / elapsed * 3600)
+
+
 def refresh_balance(keys):
     """刷新指定几家余额，合并进 积分盘查.json，不动其他家的数据。
     一家可能出多行（ZCode 双桶），逐行按 key 合并。
@@ -3601,8 +3620,13 @@ def refresh_balance(keys):
         return any(k == base or k.startswith(base + "-") for base in keys)
     old_by_key = {a.get("key"): a for a in apps if in_family(a.get("key") or "")}
     apps = [a for a in apps if not in_family(a.get("key") or "")]
+    observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for new in INVENTORY:
         old = old_by_key.get(new["key"])
+        new["observed_at"] = observed_at
+        burn = _recent_burn_ratio(new, old, datetime.now(timezone.utc))
+        new["burn_ratio"] = burn
+        new["burn_at"] = observed_at if burn > 0 else None
         if old is not None:
             if new.get("claimed") is None:
                 new["claimed"] = old.get("claimed")
