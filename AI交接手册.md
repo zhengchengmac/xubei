@@ -35,6 +35,13 @@
 
 ## 变更记录
 
+### 2026-11-28 续杯守卫：可判定的健康自检 + 修复白名单 + Qoder 定时自动化
+
+- **机制**：`tools/守卫.py` 做九项机械判定（进程、数据新鲜度、消耗数据过期、图标源、今日状态、台账完整性、版本与 tag、launchd、冒烟），输出 `OK/WARN/FIX_NEEDED` 行；FIX 行带白名单修复动作（restart/rescan/rebuild/icon/backfill/fixcode）。配套 Qoder 定时任务「续杯守卫」（ID `b9cc3f86`，每 30 分钟、Auto Approval、独立会话）：跑守卫 → 退出码 0 一句话汇报；2 就照 FIX 行逐条修复并复跑确认；1 只报告。铁律写死在提示词：不删盘查行、不碰 Magpie 凭据、不跑 install.sh、不动 launchd 定时任务、修复成功才允许 commit+tag。
+- **模型**：任务模型走 Magpie 新分组 `group/free-zero-guard`（0倍免费池 → 便宜优先兜底，order 路由；Qoder 目录键 `byok:magpie/group%2Ffree-zero-guard`）。
+- **验证**：全绿退出码 0；向 `积分盘查.json` 注入假图标路径后正确报 `[FIX_NEEDED]` 退出码 2 并给出修复动作，还原后复跑全绿。
+- **对应 commit**：见 git log（tag `v0.36.0`）。
+
 ### 2026-11-28 AutoClaw 登录活跃奖励自动入账（使用者在客户端看到每日 +300）
 
 - **发现**：流水里有两笔不同的每日发放——任务签到 200（`daily_signin`，annual 钱包）和「每日签到奖励」300（`activity_id=autoclaw_checkin_daily`，campaign 钱包）。300 之前由使用者每晚在客户端登录时领到；触发点是 `POST /userapi/v1/user-info`（device_id 取 token 的 JWT claim）。
@@ -72,13 +79,5 @@
 - **边界**：CodeArts 的华为临时凭据约 2 小时过期，续杯无法自己续（也不能碰一次性 refresh token），过期时该行写「等 Magpie 刷新」；AutoClaw access 约 24 小时。CodeArts 签到接口是非官方接口（Magpie 插件 README 自己声明可能违反华为云服务条款）。
 - **验证**：真实账号跑通——AutoClaw 签到 +200 积分、CodeArts 领取 +100 积分（当日第二次跑均正确回「已签到」）；余额 AutoClaw 20196 积分、CodeArts 899.38/900；`py_compile`、`swiftc -typecheck`、冒烟 14 项全过。
 - **对应 commit**：`5da8c24`（tag `v0.32.0`）。
-
-### 2026-11-27 没打开任何 App 时也实时刷新额度
-
-- **问题**：Swift 的 15 秒 tick 里 `guard activeKey != nil`，没打开任何受支持 App 时整段刷新停掉，额度只靠每天 10:01 / 15:01 / 20:01 三轮定时轮更新。使用者用 Magpie 在后台消耗模型额度，菜单要几小时后才反映。
-- **改动**：`领积分.py` 新增 `--balance-all`，`refresh_balance(keys)` 改为接受多家、单家与整轮共用同一套盘查合并 / 失败保留 / 台账节流；Swift 新增 `refreshBalanceAll()` 与 `runBalanceTask()`，15 秒 tick 里所有家每 60 秒整轮刷一次，前台那家另外按 15 秒档单独刷，启动时先刷一轮；任一时刻最多一个余额进程。
-- **口径**：前台 15 秒（Kimi 30 秒、装 Wake 时 Qoder 120 秒）不变；整轮 60 秒始终跑，不看前台有没有在用某家（只在前台时刷会让其他没打开的家停在每天 3 次）。整轮刷新是一个 Python 进程读完全部家，不是 9 个进程，只占一把 `.run.lock`；台账快照仍按同一家 10 分钟节流。
-- **验证**：`py_compile`、`swiftc -typecheck`、冒烟 13 项全过；未打开任何受支持 App 时观察 `积分盘查.json` 的 `updated_at` 每分钟更新。
-- **对应 commit**：`d3aee68`（tag `v0.31.0`）。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->
