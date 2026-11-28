@@ -139,6 +139,8 @@ fi
 #    所以绝不代签——只从 Magpie 读额度和「今日签没签」，没签时提醒去豆包电脑版点
 if grep -Fq "def inventory_doubao" 领积分.py && \
    grep -Fq 'magpie_quota_windows("doubao")' 领积分.py && \
+   grep -Fq '(signin or {}).get("name")' 领积分.py && \
+   grep -Fq 'state = "状态未知"' 领积分.py && \
    ! grep -qE "def collect_doubao|campaign/landing/checkin|item/reward/claim" 领积分.py && \
    grep -Fq '"Doubao": return "豆包工作"' Sources/main.swift; then
   ok "豆包工作只读（不代签），额度与签到状态取自 Magpie"

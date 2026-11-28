@@ -2306,7 +2306,7 @@ def inventory_doubao():
         return
     quota = next((w for w in windows if w.get("unit") == "积分"), None)
     signin = next((w for w in windows if (w.get("name") or "").startswith("每日签到")), None)
-    signin_text = (signin.get("name") or "").strip("每日签到（）")
+    signin_text = ((signin or {}).get("name") or "").strip("每日签到（）") or "签到状态未知"
     if quota is None:
         inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
                       quota_known=False, note=f"Magpie 没给出积分余额 · {signin_text}",
@@ -2323,15 +2323,20 @@ def inventory_doubao():
         except (ValueError, TypeError):
             pass
     signed = signin is not None and "已签" in signin_text
-    state = "" if signed else "待签到"
+    if signin is None:
+        state = "状态未知"
+        hint = "（Magpie 没读到签到状态）"
+    elif signed:
+        state, hint = "", ""
+    else:
+        state, hint = "待签到", "（去豆包电脑版点一下）"
     inventory_add("doubao", "豆包工作", "/Applications/DoubaoWork.app",
                   unit="分", total=limit, remaining=remain,
                   purchased=0, gifted=limit, used=amount,
                   quota_known=False, expires=expires, expires_days=days,
                   state_text=state,
                   note=f"Magpie 同一账号 · {quota.get('name') or '额度'} {amount}/{limit} 分 · "
-                       f"{signin_text or '签到状态未知'}"
-                       + ("" if signed else "（去豆包电脑版点一下）"))
+                       f"{signin_text}{hint}")
     if remain is not None:
         LEDGER_LINES.append(_balance_line("Doubao", credits=remain))
     if signed:
