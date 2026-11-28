@@ -80,6 +80,7 @@
 - **采集器**：`inventory_zcode()` 给套餐里对应的那行标 `current: true`（`inventory_add` 新增 `current` 参数）。匹配用套餐名对模型名**按结尾比、不分大小写**，`GLM-5.3` 不会误中 `GLM-5.3-Flash`。读不到就一行都不标；任何失败只返回 `None`，不拖累额度读取。
 - **App**：`InvApp.current`；`zcodePrimary()` 认标记；`statusRows()` 把 ZCode 筛到这一行；该行第二行小字以「当前在用」开头（口径同 Qoder「桌面端在用」）；`notifyLowQuota` 对 ZCode 也只看这一行。**同日补充（使用者报「用完了为什么还显示」）**：`splitApps` 不再给 ZCode 当前行开折叠豁免——用光照常收进「已失效 / 读不到」，主区只留还能用的行；菜单栏 0% 警示保留（选行走 `statusRows`，与折叠无关）。。
 - **唯一入口**：新抽出三个全局纯函数 `quotaPercent` / `statusRows` / `quotaTitle`，`refresh()` 和 `--dump` 共用——`--dump` 标题那行现在直接写出会显示的数字和取的是哪一行。新增 `--dump --as zcode`（按「前台是某家」核对，不用真切窗口）。删掉了 `App.percent` 实例方法。
+- **2026-11-28 修正不足 1% 误显示成 0%**：ZCode GLM-5.3-Flash 实际还剩 `86502 / 3 亿 token`（约 `0.0288%`），旧显示四舍五入成 `0%`，让使用者误以为已经用光。现在 `quotaRatio()` + `quotaPercentText()` 统一处理菜单栏和额度行：**正数不足 1% 显示 `<1%`，真正剩余 0 才显示 `0%`**。折叠判据不变，仍只在 `remaining <= 0` 时收起来。对应 commit `9a1299b`（tag `v0.33.4`）。
 - **回退**：读不到当前模型时仍显示「最紧张的那个」，和 11-25 行为一致。
 - **验证**：真实数据 `--dump --as zcode` → ` 38% ← ZCode GLM-5.3-Flash`；`--as qoder` / 真实前台 WorkBuddy 不受影响；临时目录模拟「当前模型用光」→ `0%` 且该行留主区、「读不到当前模型」→ 回退 `20%`；`--render-rows` 的 ZCode 行第二行「今日 0 分 · 当前在用 · 有效期到…」完整未截断；冒烟新增闸门 ⑦。
 
