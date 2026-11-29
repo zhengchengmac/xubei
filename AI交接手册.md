@@ -35,6 +35,13 @@
 
 ## 变更记录
 
+### 2026-11-29 AutoClaw 显示百分比 + 每家显示最近用的模型
+
+- **AutoClaw 百分比**：它没有月度总量，原来只能显示绝对值。改用 Magpie「本轮消耗」窗口的 `limit` 当分母（= 自上次入账以来的峰值余额，和插件卡片同一笔账），`total=max(峰值, 余额)` 保证 ≤100%，实测 11137/12788=87%。**不要**拿“近 7 天活动入账”当分母：活动流水接口只留最近约 200 条，消耗多时覆盖不到 7 天，分母会偏小。
+- **最近模型**：只读 `~/.config/magpie/affinity.json`（`provider/model|session` 最新一条，12 小时内才认），按 provider 映射到盘查行 `model/model_at`；菜单第二行显示「最近模型 X」，正在消耗时橙色「模型 X」。覆盖 AutoClaw/CodeArts/豆包/WorkBuddy/Trae/MiniMax；Qoder 自选模型不在 affinity 里，ZCode 模型已在行名上，都不重复。
+- **验证**：真实数据渲染——AutoClaw「87% · 11137/12788 积分 · 最近模型 Auto」，注入燃烧数据后变橙色「模型 Auto」；WorkBuddy 显示「最近模型 deepseek-v4.1-flash」；`py_compile`、`swiftc -typecheck`、冒烟 23 项、手册体检全过。
+- **对应 commit**：`46accc2`（tag `v0.38.0`）。
+
 ### 2026-11-28 续杯守卫：可判定的健康自检 + 修复白名单 + Qoder 定时自动化
 
 - **机制**：`tools/守卫.py` 做九项机械判定（进程、数据新鲜度、消耗数据过期、图标源、今日状态、台账完整性、版本与 tag、launchd、冒烟），输出 `OK/WARN/FIX_NEEDED` 行；FIX 行带白名单修复动作（restart/rescan/rebuild/icon/backfill/fixcode）。配套 Qoder 定时任务「续杯守卫」（ID `b9cc3f86`，每 30 分钟、Auto Approval、独立会话）：跑守卫 → 退出码 0 一句话汇报；2 就照 FIX 行逐条修复并复跑确认；1 只报告。铁律写死在提示词：不删盘查行、不碰 Magpie 凭据、不跑 install.sh、不动 launchd 定时任务、修复成功才允许 commit+tag。
@@ -69,15 +76,5 @@
 - **2026-11-28 连带修复领取落盘时机**：10:01 的领取其实全部成功，但崩在余额盘查阶段，`LEDGER_LINES` 里 7 笔已领 grant 一直没落盘，菜单「今日实领」全变 0。现在 `main()` 在所有领取之后、余额盘查之前先 `_flush_ledger_lines()`；落盘后清空内存，避免 `write_status()` 再刷一次时把同一批 grant/balance 写两遍。当天 7 笔已按真实日志补回（Qoder 两账号、Trae、MiniMax、WorkBuddy、AutoClaw、CodeArts），重跑验证没有重复。对应 commit `fb633ea`（tag `v0.33.3`）。
 - **未做**：模拟点客户端（路线一）要辅助功能权限、豆包改版就失效、还有被风控的风险，使用者选了先不做。
 - **对应 commit**：`513df86`（tag `v0.33.0`）；入账逻辑 `0e23ba2`（tag `v0.33.1`）；空窗口修复 `51c9c72`（tag `v0.33.2`）；领取落盘时机 `fb633ea`（tag `v0.33.3`）。
-
-### 2026-11-27 接入 AutoClaw 与 CodeArts（借 Magpie 已存凭据）
-
-- **为什么借 Magpie**：两家的登录与令牌刷新都由 Magpie 插件独占，refresh token 是一次性的——续杯自己再登录一次就会把 Magpie 踢下线（插件 README 明写共享会互相签出）。所以续杯只读 `~/.config/magpie/plugin-auth.json` 里的 access，不登录、不刷新、不写回。
-- **签到**：AutoClaw 走 `POST /autoclaw-proxy/proxy/autoclaw-task-complete {task_id: daily_signin}`（先查 task-list，已完成就跳过），+200 积分/天；CodeArts 走 `GET /v1/ops/delivery?channel=IDE` 找 `type=USER_LOGIN` 且标题含「签到/每日」的活动，`POST /v1/ops/claim {campaignId, channel:IDE}`，需要时再 `POST /v1/ops/confirm`，+100 积分/天。
-- **余额**：取 Magpie 的 `GET http://127.0.0.1:3425/v1/magpie/quotas` 里对应窗口（AutoClaw「积分余额」、CodeArts「总积分」），口径与 Magpie 卡片一致；同时写 `balance` 快照进台账，消耗行能算日均。
-- **踩过的坑**：华为签名必须补 URI 尾斜杠、查询串 RFC3986 排序编码、带 `x-sdk-content-sha256`/`x-security-token`；`host` 只参与签名不能显式发；snap-access 还要求未签名的 `Agent-Type: PromptCenter` 与 `X-Language: zh-cn`，缺一个就 400。urllib 会自动补未签名头，所以改用 `http.client` 精确控制。
-- **边界**：CodeArts 的华为临时凭据约 2 小时过期，续杯无法自己续（也不能碰一次性 refresh token），过期时该行写「等 Magpie 刷新」；AutoClaw access 约 24 小时。CodeArts 签到接口是非官方接口（Magpie 插件 README 自己声明可能违反华为云服务条款）。
-- **验证**：真实账号跑通——AutoClaw 签到 +200 积分、CodeArts 领取 +100 积分（当日第二次跑均正确回「已签到」）；余额 AutoClaw 20196 积分、CodeArts 899.38/900；`py_compile`、`swiftc -typecheck`、冒烟 14 项全过。
-- **对应 commit**：`5da8c24`（tag `v0.32.0`）。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->
