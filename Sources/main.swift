@@ -135,6 +135,13 @@ let stampFormat: DateFormatter = {
     return f
 }()
 
+/// 不带时区的时间戳按本地时间解析（WorkBuddy 写回的 expires_at 就是这种）
+let localStampFormat: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+    return f
+}()
+
 let minuteFormat: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm"
@@ -175,9 +182,15 @@ func notifyNewCampaigns(_ fresh: [Campaign]) {
 
 
 func parseStamp(_ text: String) -> Date? {
-    // 服务端给的是带微秒的 ISO 串，截到秒再解析
-    let head = String(text.prefix(19)) + "Z"
-    return stampFormat.date(from: head)
+    // 服务端给的是带微秒的 ISO 串（UTC），截到秒再解析；
+    // WorkBuddy 签到写回的 expires_at 是空格分隔的本地时间（2026-12-04 18:14:44），
+    // 没有时区标记，按本地时间解析——当 UTC 会差 8 小时，把今天的到期显示成别的日子
+    let head = String(text.prefix(19)).replacingOccurrences(of: " ", with: "T")
+    if text.count > 19, text.hasSuffix("Z") || text.dropFirst(19).contains("+") || text.dropFirst(19).contains("-") {
+        return stampFormat.date(from: head + "Z")
+    }
+    localStampFormat.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+    return localStampFormat.date(from: head)
 }
 
 /// 一笔将来会到期的积分：哪家、什么时候、多少分
@@ -203,8 +216,9 @@ func expiryWhenText(_ when: Date, now: Date) -> String {
     return "\(max(daysUntil(when, from: now), 1)) 天后"
 }
 
-/// 台账里的服务名 → 菜单里那一行的 key（目前只有这两家会记 grant 行）
-let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax"]
+/// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
+/// 现在写 expires_at 的家有 Qoder / MiniMax / CodeBuddy(WorkBuddy)，别家如实不带分数。
+let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy"]
 
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
@@ -212,11 +226,10 @@ func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
         .compactMap { row -> Expiry? in
             guard let text = row.expires_at, let when = parseStamp(text), when > now else { return nil }
             var label = row.service ?? "?"
-            // Qoder 有两个账号：提示里带上账号短名，别把两个账号的笔数混成一家
-            if row.service == "Qoder",
-               let who = (row.account_name?.isEmpty == false ? row.account_name : row.account),
-               !who.isEmpty {
-                label = "Qoder(\(who))"
+            // Qoder 有两个账号：label 用 uid 前 8 位（和盘查行 key qoder-<uid8> 对齐），
+            // 账号短名留给 tooltip 显示；旧记录没有 account 的仍归到 Qoder
+            if row.service == "Qoder", let uid = row.account, !uid.isEmpty {
+                label = "Qoder(\(uid))"
             }
             return Expiry(service: label, when: when, amount: row.amount ?? 0)
         }
@@ -225,9 +238,9 @@ func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
 
 /// 悬停提示：一笔一行，按到期时间依次排；service 收窄到一家时不重复写软件名。
 /// 台账里积了几十笔，提示只列最近 limit 笔，剩下的折成一句，别糊一屏。
-func expiryTooltip(_ items: [Expiry], service: String?, now: Date, limit: Int = 6) -> String {
+func expiryTooltip(_ items: [Expiry], service: String?, now: Date, apps: [InvApp] = [], limit: Int = 6) -> String {
     let shown = items.prefix(limit).map { e -> String in
-        let who = service == nil ? "\(e.service) " : ""
+        let who = service == nil ? "\(serviceDisplayName(e.service, apps: apps)) " : ""
         return "\(who)\(expiryDayFormat.string(from: e.when)) \(e.amount) 分到期"
             + "（\(expiryWhenText(e.when, now: now))）"
     }
@@ -244,21 +257,33 @@ func expiryTooltip(_ items: [Expiry], service: String?, now: Date, limit: Int = 
 func expiriesByKey(_ items: [Expiry]) -> [String: [Expiry]] {
     var out: [String: [Expiry]] = [:]
     for e in items {
+        // Qoder 的到期按账号分到对应行：label 形如 Qoder(2775)，account 是 uid 前 8 位
+        if e.service.hasPrefix("Qoder("), e.service.hasSuffix(")"),
+           let key = LEDGER_SERVICE_KEY["Qoder"] {
+            let who = String(e.service.dropFirst("Qoder(".count).dropLast())
+            out["\(key)-\(who)", default: []].append(e)
+            continue
+        }
         if let key = LEDGER_SERVICE_KEY[e.service] { out[key, default: []].append(e) }
     }
     return out
 }
 
-/// 菜单里的一行：小字从「最早 X月X日 到期」补成「最早 X月X日 N 分到期」，
-/// 悬停时依次列出这家后面几笔。别的口径（桌面端在用 / 套餐到 / 接口未提供）原样不动。
-func menuRow(_ app: InvApp, byKey: [String: [Expiry]], now: Date) -> (app: InvApp, tip: String?) {
+/// 菜单里的一行：台账里有带到期日的 grant 时，小字统一成「最早 X月X日 N 分到期」
+///（不再要求原文本以「最早」开头——Qoder 行被「桌面端在用 · 凭据到…」占着，旧条件永远匹配不上）。
+/// 台账没有的（Trae/豆包/AutoClaw 等不写 expires_at）保持接口给的日期原样。
+func menuRow(_ app: InvApp, byKey: [String: [Expiry]], now: Date, apps: [InvApp] = []) -> (app: InvApp, tip: String?) {
     var row = app
     let mine = byKey[app.key] ?? []
-    if let first = mine.first, (row.expires ?? "").hasPrefix("最早 ") {
-        row.expires = "最早 \(expiryDayFormat.string(from: first.when)) \(first.amount) 分到期"
+    if let first = mine.first {
+        let expiryText = "最早 \(expiryDayFormat.string(from: first.when)) \(first.amount) 分到期"
+        // Qoder 账号行原来那串「桌面端在用 · 凭据到…」是身份信息，拼在到期后面别丢
+        let old = row.expires ?? ""
+        let extra = old.components(separatedBy: " · ").filter { !$0.hasPrefix("最早") && !$0.isEmpty }
+        row.expires = ([expiryText] + extra).joined(separator: " · ")
     }
     var tips: [String] = []
-    if !mine.isEmpty { tips.append(expiryTooltip(mine, service: nil, now: now)) }
+    if !mine.isEmpty { tips.append(expiryTooltip(mine, service: nil, now: now, apps: apps)) }
     if let note = app.note, !note.isEmpty { tips.append(note) }
     return (row, tips.isEmpty ? nil : tips.joined(separator: "\n\n"))
 }
@@ -358,18 +383,11 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         lines[0] = "还没跑过一次领积分"
     }
 
-    // 第二行：按软件分别列最早到期
-    let grants = ledger.filter { $0.type == "grant" }
-        .compactMap { g -> (String, Date, Int)? in
-            guard let text = g.expires_at, let when = parseStamp(text), when > now else { return nil }
-            var label = g.service ?? "?"
-            // Qoder 有两个账号：按账号分开算到期和笔数（旧记录没有 account 字段，仍归到 Qoder）
-            if g.service == "Qoder" {
-                let who = (g.account_name?.isEmpty == false ? g.account_name : g.account) ?? ""
-                if !who.isEmpty { label = "Qoder(\(who))" }
-            }
-            return (label, when, g.amount ?? 0)
-        }
+    // 第二行：按软件分别列最早到期。和到期看板、行小字共用 upcomingExpiries() 这一个入口，
+    // 免得三处各算一套、Qoder 账号标签对不上（2026-11-29 修）
+    let grants: [(String, Date, Int)] = upcomingExpiries(ledger, now: now).map {
+        ($0.service, $0.when, $0.amount)
+    }
     if grants.isEmpty {
         lines[1] = "到期：台账里还没有未过期的领取记录"
     } else {
@@ -386,7 +404,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             let total = items.reduce(0) { $0 + $1.1 }
             // 最早这一笔自己的分数写在日期后面：只写日期会让人以为整家都是那天到期
             let soonAmount = items.first(where: { $0.0 == soon })?.1 ?? 0
-            expiryLines.append((soon, "\(serviceDisplayName(svc)) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
+            expiryLines.append((soon, "\(serviceDisplayName(svc, apps: apps)) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
                 + "（\(whenText)，共 \(items.count) 笔 \(total) 分）"))
         }
         let joined = expiryLines.sorted { $0.0 < $1.0 }.map { $0.1 }
@@ -402,7 +420,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
             for (svc, when, amount) in soonGrants {
                 let d = Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
                 let whenText = Calendar.current.isDate(when, inSameDayAs: now) ? "今天" : "\(max(d, 1)) 天后"
-                lines.append("  \(df2.string(from: when)) \(serviceDisplayName(svc)) \(amount) 分 · \(whenText)")
+                lines.append("  \(df2.string(from: when)) \(serviceDisplayName(svc, apps: apps)) \(amount) 分 · \(whenText)")
             }
         }
     }
@@ -434,12 +452,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         let snaps = snapshots(svc)
         guard let last = snaps.last else { continue }
         // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
-        var display = serviceDisplayName(svc)
-        if svc == "Qoder",
-           let who = ledger.last(where: { $0.type == "balance" && $0.service == svc
-               && $0.account_name?.isEmpty == false })?.account_name {
-            display = "Qoder(\(who))"
-        }
+        let display = serviceDisplayName(svc, apps: apps)
         var label = "今天"
         if last.date != today {
             let parts = last.date.split(separator: "-")
@@ -617,7 +630,13 @@ func appFamily(_ key: String) -> (String, Int) {
 
 /// 台账里的 service 名是历史键，改了就切断趋势，所以只在显示时映射成现在的 App 名。
 /// CodeBuddy CN 2026-11-25 已卸载，签到改由 WorkBuddy 提供（同一账号同一套分）。
-func serviceDisplayName(_ svc: String) -> String {
+/// Qoder 的账号标签是 uid8（和盘查行 key 对齐），显示时换回账号名（nick… 2775）。
+func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
+    if svc.hasPrefix("Qoder("), svc.hasSuffix(")") {
+        let uid = String(svc.dropFirst("Qoder(".count).dropLast())
+        if let row = apps.first(where: { $0.uid8 == uid }) { return row.name }
+        return "Qoder(\(uid))"
+    }
     switch svc {
     case "CodeBuddy": return "WorkBuddy"
     case "Doubao": return "豆包工作"
@@ -1855,7 +1874,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         headerRow = headRow
         header.view = headRow
         // 悬停：还没过期的每一笔按到期时间依次列出来（补充行只写得出最早那一笔）
-        let allTip = expiryTooltip(expiries, service: nil, now: now)
+        let allTip = expiryTooltip(expiries, service: nil, now: now, apps: apps)
         if !allTip.isEmpty { header.toolTip = allTip }
         menu.addItem(header)
         menu.addItem(.separator())
@@ -1866,7 +1885,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             section.view = SectionRow(title: "额度", legend: true, width: rowW)
             menu.addItem(section)
             for a in activeApps {
-                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now)
+                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now, apps: apps)
                 let item = NSMenuItem()
                 item.title = a.name         // 自定义视图没有可读标题，补上给辅助功能和自检树
                 let row = AppBarRow(app: rowApp, width: rowW)
@@ -1886,7 +1905,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let deadMenu = NSMenu(title: "已失效 / 读不到")
             deadMenu.autoenablesItems = false
             for a in deadApps {
-                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now)
+                let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now, apps: apps)
                 let item = NSMenuItem()
                 item.title = a.name
                 let row = AppBarRow(app: rowApp, width: rowW)
@@ -2231,10 +2250,10 @@ if CommandLine.arguments.contains("--render-rows") {
     // 和 rebuildMenu 用同一份到期小字（menuRow），渲染出来的才是菜单里真实那一行
     let expiryByKey = expiriesByKey(upcomingExpiries(ledger, now: now))
     for a in activeApps {
-        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now).app, width: w), a.key)
+        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now, apps: apps).app, width: w), a.key)
     }
     for a in deadApps {
-        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now).app, width: w), "dead-\(a.key)")
+        save(AppBarRow(app: menuRow(a, byKey: expiryByKey, now: now, apps: apps).app, width: w), "dead-\(a.key)")
     }
     for m in endedModels {
         save(FreeModelRow(model: m, width: w), "dead-free-\(m.name)")
