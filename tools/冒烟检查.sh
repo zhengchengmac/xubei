@@ -225,6 +225,17 @@ else
   bad "菜单栏轮播开关缺失"
 fi
 
+# ⑰ AutoClaw 百分比用「本轮峰值」做分母；行内“最近模型/模型”来自 Magpie affinity（只读）
+if grep -Fq 'magpie_quota_window("autoclaw-cn", "本轮消耗")' 领积分.py && \
+   grep -Fq 'def attach_recent_models' 领积分.py && \
+   grep -Fq 'MAGPIE_AFFINITY' 领积分.py && \
+   grep -Fq '最近模型' Sources/main.swift && \
+   grep -Fq 'burning ? "模型" : "最近模型"' Sources/main.swift; then
+  ok "AutoClaw 百分比按本轮峰值；行内显示最近模型（消耗中变“模型”）"
+else
+  bad "AutoClaw 百分比分母或模型字段缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

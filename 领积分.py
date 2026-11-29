@@ -2290,6 +2290,67 @@ def magpie_quota_window(provider, window_name):
     return next((w for w in magpie_quota_windows(provider) if w.get("name") == window_name), None)
 
 
+# ---------------------------------------------------------------- 最近在用的模型（Magpie affinity）
+# Magpie 的 affinity.json 按「provider/model|session」记最近一次路由，value 里有 provider、model、at。
+# 只读这个文件就能回答「这家刚才用哪个模型花的额度」，不碰凭据、不问上游。
+MAGPIE_AFFINITY = HOME / ".config" / "magpie" / "affinity.json"
+MAGPIE_PROVIDER_ROWS = {
+    "autoclaw-cn": ("autoclaw",), "codearts": ("codearts",), "doubao": ("doubao",),
+    "workbuddy": ("codebuddy",), "workbuddy-ai": ("codebuddy",),
+    "trae-cn": ("trae",), "minimax-code": ("minimax",),
+}
+
+
+def _model_label(provider, model):
+    """插件里的内部模型 id 换成菜单里好认的名字。"""
+    if provider.startswith("autoclaw"):
+        return {"zai_auto": "Auto", "zai_auto-fast": "Auto-Fast",
+                "zai_glm-x-preview": "GLM-5.4", "zai_glm-5.3-flash": "GLM-5.3-Flash",
+                "zaicoding_glm-5.3": "GLM-5.3"}.get(model, model)
+    if provider == "doubao":
+        return "自动" if model == "doubao-auto" else model
+    return model
+
+
+def magpie_recent_models(max_age_hours=12):
+    """{provider: (model 显示名, at ISO)}，每家只留最近一次；超过 max_age 的丢掉，别拿几天前的当“正在用”。"""
+    try:
+        data = json.loads(MAGPIE_AFFINITY.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    now = datetime.now(timezone.utc)
+    latest = {}
+    for entry in data.values() if isinstance(data, dict) else []:
+        if not isinstance(entry, dict):
+            continue
+        prov = str(entry.get("rest") or "")
+        model = str(entry.get("model") or "")
+        at = str(entry.get("at") or "")
+        if not prov or not model or not at:
+            continue
+        try:
+            seen = datetime.fromisoformat(at.replace("Z", "+00:00"))
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if (now - seen).total_seconds() > max_age_hours * 3600:
+            continue
+        if prov not in latest or at > latest[prov][1]:
+            latest[prov] = (_model_label(prov, model), at)
+    return latest
+
+
+def attach_recent_models(rows):
+    """给盘查行补 model/model_at（只有能可靠对上 provider 的家）。"""
+    recent = magpie_recent_models()
+    for row in rows:
+        for prov, keys in MAGPIE_PROVIDER_ROWS.items():
+            if row.get("key") in keys and prov in recent:
+                row["model"], row["model_at"] = recent[prov]
+                break
+
+
 def inventory_doubao():
     """豆包工作：只读。登录和签到都在 Magpie 的豆包插件里，续杯不碰凭据。
     签到接口从网页侧调会被拒（710010702），而且失败那一下会作废当天额度，
@@ -2636,11 +2697,30 @@ def inventory_autoclaw():
                             (when - datetime.now(timezone.utc)).total_seconds() / 86400
         except (ValueError, TypeError):
             pass
-    inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
-                  unit=unit, total=None, remaining=amount,
-                  quota_known=False, expires=expires, expires_days=days,
-                  note=f"Magpie 同一账号 · 余额 {_token_amount(int(amount)) if amount else 0} {unit}"
-                       + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
+    # 分母用 Magpie 的「本轮消耗」峰值：它是自上次入账以来的最高余额，
+    # 和插件卡片上的「本轮消耗」是同一笔账；AutoClaw 本身没有月度总量
+    peak = None
+    try:
+        win = magpie_quota_window("autoclaw-cn", "本轮消耗")
+        v = (win or {}).get("limit")
+        if isinstance(v, (int, float)) and v > 0:
+            peak = int(v)
+    except Exception:
+        pass
+    base = max(peak or 0, int(amount or 0))
+    if base > 0 and amount is not None and amount <= base:
+        inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
+                      unit=unit, total=base, remaining=amount,
+                      purchased=0, gifted=base, used=base - amount, basis=base,
+                      quota_known=False, expires=expires, expires_days=days,
+                      note=f"Magpie 同一账号 · 本轮峰值 {_token_amount(base)} {unit}"
+                           + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
+    else:
+        inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
+                      unit=unit, total=None, remaining=amount,
+                      quota_known=False, expires=expires, expires_days=days,
+                      note=f"Magpie 同一账号 · 余额 {_token_amount(int(amount)) if amount else 0} {unit}"
+                           + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
     if amount is not None:
         LEDGER_LINES.append(_balance_line("AutoClaw", credits=amount))
 
@@ -3539,6 +3619,7 @@ def write_inventory(campaigns=None, free_models=None):
                 if exp_dt and exp_dt > datetime.now(timezone.utc):
                     if svc not in expiry or exp < expiry[svc][0]:
                         expiry[svc] = (exp, exp_dt)
+    attach_recent_models(INVENTORY)
     for row in INVENTORY:
         if row["claimed"] is None:
             total = granted.get(LEDGER_NAMES.get(row["key"]))
@@ -3749,6 +3830,7 @@ def refresh_balance(keys):
         return any(k == base or k.startswith(base + "-") for base in keys)
     old_by_key = {a.get("key"): a for a in apps if in_family(a.get("key") or "")}
     apps = [a for a in apps if not in_family(a.get("key") or "")]
+    attach_recent_models(INVENTORY)
     observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for new in INVENTORY:
         old = old_by_key.get(new["key"])

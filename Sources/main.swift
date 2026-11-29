@@ -89,6 +89,8 @@ struct InvApp: Codable {
     var current: Bool? = nil       // 一家多行里「当前在用」的那个（ZCode 双模型，采集器按最近任务标的）
     var burn_ratio: Double? = nil  // 近期消耗速度：当前余额每小时下降比例（0=没在消耗）
     var burn_at: String? = nil     // 这次消耗读数的时间（ISO8601），超过 120 秒自动停闪
+    var model: String? = nil       // 最近一次实际花的模型（Magpie affinity，按 provider 认）
+    var model_at: String? = nil    // 那次模型调用的时间
 }
 
 struct Credential: Codable {
@@ -284,6 +286,9 @@ func menuRow(_ app: InvApp, byKey: [String: [Expiry]], now: Date, apps: [InvApp]
     }
     var tips: [String] = []
     if !mine.isEmpty { tips.append(expiryTooltip(mine, service: nil, now: now, apps: apps)) }
+    if let model = app.model, !model.isEmpty {
+        tips.append("最近模型：\(model)" + (app.model_at.map { "（\($0.prefix(16))）" } ?? ""))
+    }
     if let note = app.note, !note.isEmpty { tips.append(note) }
     return (row, tips.isEmpty ? nil : tips.joined(separator: "\n\n"))
 }
@@ -1208,6 +1213,18 @@ final class AppBarRow: NSView {
             .font: NSFont.systemFont(ofSize: 10.5),
             .foregroundColor: earned > 0 ? NSColor.systemGreen : .secondaryLabelColor,
         ])
+        // 正在消耗时把「模型」摆在今日实领后面，一眼知道这笔额度花在哪个模型上
+        if let model = app.model, !model.isEmpty {
+            let burning = isBurning(app)
+            detailText.append(NSAttributedString(string: " · ", attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+            detailText.append(NSAttributedString(string: "\(burning ? "模型" : "最近模型") \(model)", attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: burning ? .medium : .regular),
+                .foregroundColor: burning ? NSColor.systemOrange : NSColor.secondaryLabelColor,
+            ]))
+        }
         if !detail.isEmpty {
             detailText.append(NSAttributedString(string: " · ", attributes: [
                 .font: NSFont.systemFont(ofSize: 10.5),
