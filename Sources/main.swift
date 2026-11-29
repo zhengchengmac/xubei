@@ -1790,7 +1790,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menuBarVisible(snapshot: snapshot, now: Date(), hasCampaign: hasFresh,
                           hasExpiring: hasExpiring) || activeKey != nil {
             if status == nil { status = buildStatusItem() }
-            if let key = activeKey {
+            // 轮播开关打开时，"正在消耗的 Agent"压过前台显示：前台没在消耗才轮播别的家
+            let frontBurning = activeKey.flatMap { key in
+                statusRows(key: key, apps: inv?.apps ?? []).first(where: { isBurning($0) })
+            }
+            if carouselEnabled, frontBurning == nil, rotateBurningAgent(apps: inv?.apps ?? []) {
+                // 轮播显示了正在消耗的那家（rotateBurningAgent 内部推进）
+            } else if let key = activeKey {
                 // 选哪几行、显示什么字，都走 statusRows / quotaTitle 这两个入口
                 // （--dump 也用它们，报出来的就是这里显示的）
                 let rows = statusRows(key: key, apps: inv?.apps ?? [])
@@ -1801,8 +1807,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     status?.button?.title = quotaTitle(rows: rows) ?? " —"
                     setStatusIcon(activePath ?? rows.first?.app)
                 }
-            } else if carouselEnabled, rotateBurningAgent(apps: inv?.apps ?? []) {
-                // 轮播模式：前台没在用某家时，把正在消耗的那几家轮流显示（rotateBurningAgent 内部推进）
             } else if allClaimed(snapshot, running: running, now: Date()) {
                 setStatusCup(filled: true, title: "")
             } else {
