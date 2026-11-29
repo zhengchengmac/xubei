@@ -1424,6 +1424,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var balanceProcess: Process?
     var menubarBlinkTimer: Timer?   // 前台那家正在消耗时，菜单栏图标同步闪烁
     var frontmostBurnAt: String?    // 菜单栏闪烁的相位基准：当前消耗中那家的 burn_at
+    var carouselIndex = 0           // 轮播正在消耗的 Agent：当前显示到第几家
+    var carouselLastAt = Date.distantPast
     var switchProcess: Process?
     var switching = false
 
@@ -1635,6 +1637,46 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    let CAROUSEL_KEY = "menubarCarouselBurning"
+    let CAROUSEL_HOLD: TimeInterval = 3   // 每家停留约 3 秒，按 15 秒 tick 推进
+
+    var carouselEnabled: Bool {
+        UserDefaults.standard.bool(forKey: CAROUSEL_KEY)
+    }
+
+    @objc func toggleCarousel() {
+        let next = !carouselEnabled
+        UserDefaults.standard.set(next, forKey: CAROUSEL_KEY)
+        if !next {
+            carouselIndex = 0
+            refresh()
+        }
+        rebuildMenu()
+        refresh()
+    }
+
+    /// 轮播正在消耗的 Agent：按消耗速度从快到慢排队，每家停留约 3 秒。
+    /// 返回 true 表示这一拍显示了某家（菜单栏 title+icon 都换成它的）。
+    func rotateBurningAgent(apps: [InvApp]) -> Bool {
+        let burning = apps.filter { isBurning($0) }
+            .sorted { ($0.burn_ratio ?? 0) > ($1.burn_ratio ?? 0) }
+        guard !burning.isEmpty else {
+            carouselIndex = 0
+            return false
+        }
+        if Date().timeIntervalSince(carouselLastAt) >= CAROUSEL_HOLD {
+            carouselIndex = (carouselIndex + 1) % burning.count
+            carouselLastAt = Date()
+        }
+        let app = burning[carouselIndex % burning.count]
+        status?.button?.title = quotaTitle(rows: [app]) ?? " —"
+        setStatusIcon(app.app ?? appIconFallbackPath(app))
+        return true
+    }
+
+    /// 盘查行自带的 app 路径就是图标源；这里只兜一层，取不到就交给 setStatusIcon 的默认杯子。
+    func appIconFallbackPath(_ app: InvApp) -> String? { app.app }
+
     /// 今日进度这一项：没领齐是空心杯 + 数字；全部领齐是实心杯、不写字
     func setStatusCup(filled: Bool, title: String) {
         if let image = NSImage(systemSymbolName: filled ? "mug.fill" : "mug",
@@ -1759,6 +1801,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     status?.button?.title = quotaTitle(rows: rows) ?? " —"
                     setStatusIcon(activePath ?? rows.first?.app)
                 }
+            } else if carouselEnabled, rotateBurningAgent(apps: inv?.apps ?? []) {
+                // 轮播模式：前台没在用某家时，把正在消耗的那几家轮流显示（rotateBurningAgent 内部推进）
             } else if allClaimed(snapshot, running: running, now: Date()) {
                 setStatusCup(filled: true, title: "")
             } else {
@@ -1970,6 +2014,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             host.isEnabled = true
             actionRoot.addItem(host)
         }
+        let carousel = NSMenuItem(title: "菜单栏轮播消耗中的 Agent",
+                                  action: #selector(toggleCarousel), keyEquivalent: "")
+        carousel.target = self
+        carousel.state = carouselEnabled ? .on : .off
+        carousel.toolTip = "勾上：前台没在用某家时，菜单栏轮流显示正在消耗积分的 Agent；取消：只显示前台在用的那家"
+        actionRoot.addItem(carousel)
         actionRoot.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
 
         menu.addItem(host("操作", symbol: "bolt", submenu: actionRoot))

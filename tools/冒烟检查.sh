@@ -215,6 +215,16 @@ else
   bad "AutoClaw 活跃奖励触发或去重缺失：指纹不对不发奖励，annual 流水会重复记账"
 fi
 
+# ⑯ 菜单栏轮播开关：操作菜单里有勾选项，开=前台没在用时轮播消耗中的 Agent（UserDefaults 记忆）
+if grep -Fq "func rotateBurningAgent" Sources/main.swift && \
+   grep -Fq "func toggleCarousel" Sources/main.swift && \
+   grep -Fq '菜单栏轮播消耗中的 Agent' Sources/main.swift && \
+   grep -Fq 'carousel.state = carouselEnabled ? .on : .off' Sources/main.swift; then
+  ok "菜单栏轮播开关在（勾选项 + 轮播消耗中的 Agent）"
+else
+  bad "菜单栏轮播开关缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
