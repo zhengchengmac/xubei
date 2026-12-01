@@ -236,6 +236,16 @@ else
   bad "AutoClaw 百分比分母或模型字段缺失"
 fi
 
+# ⑱ 操作菜单可开关「隐藏剩余 ≤1% 的额度行」（默认关=照常显示；开=收进失效区）
+if grep -Fq "func toggleHideTiny" Sources/main.swift && \
+   grep -Fq '隐藏剩余 ≤1% 的额度行' Sources/main.swift && \
+   grep -Fq 'hideOnePercent' Sources/main.swift && \
+   grep -Fq 'ratio <= 0.01' Sources/main.swift; then
+  ok "≤1% 额度行显示开关在（默认显示，可收进失效区）"
+else
+  bad "≤1% 显示开关缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

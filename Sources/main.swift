@@ -820,8 +820,20 @@ func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
     // 照常折叠，菜单栏的 0% 警示不受影响（选行走 statusRows，不经过这里）。
     let keep = qoderPrimary(apps)
     var active: [InvApp] = [], dead: [InvApp] = []
+    // 环境变量 XUPEI_HIDE_1PCT=1 可强制打开（--render-rows 等一次性进程测试用，
+    // 那种进程读不到 defaults write 刚写的值）
+    let hideTiny = ProcessInfo.processInfo.environment["XUPEI_HIDE_1PCT"] == "1"
+        || UserDefaults.standard.bool(forKey: "hideOnePercent")
     for a in sorted {
-        if appIsDead(a) && a.key != keep { dead.append(a) } else { active.append(a) }
+        if appIsDead(a) && a.key != keep {
+            dead.append(a)
+        } else if hideTiny, a.key != keep, let ratio = quotaRatio(a), ratio > 0, ratio <= 0.01 {
+            // 开关打开：剩余 ≤1% 的行收进「已失效 / 读不到」，主区只留真正还能用的；
+            // 正好 0% 本来就走 appIsDead，这里管的是「还剩一点点」那批
+            dead.append(a)
+        } else {
+            active.append(a)
+        }
     }
     // 主区顺序：Qoder 各账号置顶，其余按剩余积分从少到多（2026-11-24 使用者要求「倒数排列」，快用完的排前面）
     let qoderRows = active.filter { appFamily($0.key).0 == "qoder" }
@@ -1680,8 +1692,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.bool(forKey: CAROUSEL_KEY)
     }
 
-    @objc func toggleCarousel() {
-        let next = !carouselEnabled
+    @objc func toggleHideTiny() {
+        let key = "hideOnePercent"
+        UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: key), forKey: key)
+        rebuildMenu()
+        refresh()
+    }
+
+    @objc func toggleCarousel() {        let next = !carouselEnabled
         UserDefaults.standard.set(next, forKey: CAROUSEL_KEY)
         if !next {
             carouselIndex = 0
@@ -2060,6 +2078,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         carousel.state = carouselEnabled ? .on : .off
         carousel.toolTip = "勾上：前台没在用某家时，菜单栏轮流显示正在消耗积分的 Agent；取消：只显示前台在用的那家"
         actionRoot.addItem(carousel)
+        let hideTiny = NSMenuItem(title: "隐藏剩余 ≤1% 的额度行",
+                                  action: #selector(toggleHideTiny), keyEquivalent: "")
+        hideTiny.target = self
+        hideTiny.state = UserDefaults.standard.bool(forKey: "hideOnePercent") ? .on : .off
+        hideTiny.toolTip = "勾上：剩余不足 1% 的行收进「已失效 / 读不到」，主区只留还能用的；取消：照常显示"
+        actionRoot.addItem(hideTiny)
         actionRoot.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
 
         menu.addItem(host("操作", symbol: "bolt", submenu: actionRoot))
