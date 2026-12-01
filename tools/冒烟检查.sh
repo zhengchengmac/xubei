@@ -254,6 +254,15 @@ else
   bad "Qoder 在用账号用完仍占主区"
 fi
 
+# ⑳ WorkBuddy 周期包按本周期剩余（CycleCapacityRemain）算，不能拿整包生命周期 CapacityRemain 虚报
+if grep -Fq 'def pkg_remain(p):' 领积分.py && \
+   grep -Fq 'p.get("CycleCapacityRemain")' 领积分.py && \
+   grep -Fq 'return min(vals) if vals else 0' 领积分.py; then
+  ok "WorkBuddy 周期包按本周期剩余算（与 Magpie 口径一致）"
+else
+  bad "WorkBuddy 仍按整包 CapacityRemain 加总，周期包会虚报"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

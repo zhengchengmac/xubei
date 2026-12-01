@@ -1946,9 +1946,19 @@ def inventory_workbuddy():
         inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                       note=f"读不到（{e}）", state_text=short_state(str(e)))
         return None
+    # 周期包（每月刷新的体验版 500 等）：本周期可用量在 CycleCapacityRemain，
+    # CapacityRemain 是整包生命周期剩余——本周期已用光但整包还有余额时，
+    # 拿 CapacityRemain 会虚报（2026-12-01 实测：500 的包 CapacityRemain=500、
+    # CycleCapacityRemain=0，Magpie 显示 89.45、续杯却显示 589）。
+    # 取两者较小值：周期包按本周期算，一次性包两者相等、不受影响。
+    def pkg_remain(p):
+        vals = [v for v in (p.get("CapacityRemain"), p.get("CycleCapacityRemain"))
+                if isinstance(v, (int, float))]
+        return min(vals) if vals else 0
+
     total = sum(p.get("CapacitySize") or 0 for p in pkgs)
-    remain = sum(p.get("CapacityRemain") or 0 for p in pkgs)
-    active = [p for p in pkgs if (p.get("CapacityRemain") or 0) > 0]
+    remain = sum(pkg_remain(p) for p in pkgs)
+    active = [p for p in pkgs if pkg_remain(p) > 0]
     expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
     inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
                   unit="分", total=total or None, remaining=remain or None,

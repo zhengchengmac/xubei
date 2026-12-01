@@ -35,6 +35,14 @@
 
 ## 变更记录
 
+### 2026-12-01 WorkBuddy 积分与 Magpie 不一致：周期包按本周期剩余算
+
+- **报障**：续杯显示 WorkBuddy 589 分，Magpie 卡片 89.45。查下来续杯虚报了 500。
+- **根因**：资源包有两个剩余字段——`CapacityRemain`（整包生命周期）、`CycleCapacityRemain`（本周期）。每月刷新的体验版 500 包本周期用光时 `CycleCapacityRemain=0` 而 `CapacityRemain=500`（下周期重置），续杯按前者加总就把这 500 当成现在可用。实测该包 `CycleCapacityUsed=500 / CycleCapacityRemain=0`，Magpie 的口径是对的。
+- **改法**：`pkg_remain()` 取 `CapacityRemain` 与 `CycleCapacityRemain` 的较小值（一次性包两者相等不受影响）。修后续杯 89/8841，与 Magpie 89.45/8841 一致（0.45 是接口取整）。
+- **验证**：`--balance codebuddy` 实跑；冒烟 26 项全过。
+- **对应 commit**：见 git log。
+
 ### 2026-12-01 Qoder 桌面端在用账号用完也折叠
 
 - **报障**：`Qoder (2775) 0% · 0/2000 分 · 额度已用完` 还留在主区。原因：`splitApps` 对“桌面端在用账号”有折叠豁免（当初为“读不到也要看见当前登录是谁”），把用完也一起豁免了。
@@ -62,12 +70,5 @@
 - **模型**：任务模型走 Magpie 新分组 `group/free-zero-guard`（0倍免费池 → 便宜优先兜底，order 路由；Qoder 目录键 `byok:magpie/group%2Ffree-zero-guard`）。
 - **验证**：全绿退出码 0；向 `积分盘查.json` 注入假图标路径后正确报 `[FIX_NEEDED]` 退出码 2 并给出修复动作，还原后复跑全绿。
 - **对应 commit**：见 git log（tag `v0.36.0`）。
-
-### 2026-11-28 AutoClaw 登录活跃奖励自动入账（使用者在客户端看到每日 +300）
-
-- **发现**：流水里有两笔不同的每日发放——任务签到 200（`daily_signin`，annual 钱包）和「每日签到奖励」300（`activity_id=autoclaw_checkin_daily`，campaign 钱包）。300 之前由使用者每晚在客户端登录时领到；触发点是 `POST /userapi/v1/user-info`（device_id 取 token 的 JWT claim）。
-- **关键坑**：user-info **必须带官方桌面端指纹**——`AutoClaw20` 渠道 / `2.2.0` / `win-x64`——否则 `code=0` 但服务端不发奖励（Magpie 插件作者五账号实测）。金额不写死，按 `GET /agent-assetmgr/api/v1/ledgers_std?...wallet_scope=campaign` 流水里当天北京时间、`credit`、`wallet_scope=campaign` 的条目逐条入台账（`grant_id=autoclaw-ledger-<流水id>`）；任务签到的 annual 流水不在其中，不会重复记账。user-info 幂等。
-- **验证**：今天真实入账 +1800（300 每日奖励 + 1500 新用户第 2/7 天）；重复跑两次流水条目不重复；`py_compile`、冒烟 18 项、手册体检全过。
-- **对应 commit**：`2ffd38f`（tag `v0.35.0`）。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->
