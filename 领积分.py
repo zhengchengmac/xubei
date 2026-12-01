@@ -1653,13 +1653,14 @@ def minimax_inventory(token):
             except (TypeError, ValueError):
                 return None
         inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
-                      unit="分", total=num(s.get("total_remaining_amount")),
+                      unit="分", total=None,
                       remaining=num(s.get("total_remaining_amount")),
                       purchased=num(s.get("purchased_remaining_amount")),
                       gifted=num(s.get("free_remaining_amount")), used=0,
                       quota_known=False,
                       note=f"购买剩余 {s.get('purchased_remaining_amount', '—')} · "
-                           f"免费剩余 {s.get('free_remaining_amount', '—')}")
+                           f"免费剩余 {s.get('free_remaining_amount', '—')}"
+                           "（接口只给剩余、不给总量，不编百分比）")
         remain = num(s.get("total_remaining_amount"))
         if remain is not None:
             LEDGER_LINES.append(_balance_line("MiniMax", credits=remain))
@@ -2708,7 +2709,8 @@ def inventory_autoclaw():
         except (ValueError, TypeError):
             pass
     # 分母用 Magpie 的「本轮消耗」峰值：它是自上次入账以来的最高余额，
-    # 和插件卡片上的「本轮消耗」是同一笔账；AutoClaw 本身没有月度总量
+    # 和插件卡片上的「本轮消耗」是同一笔账；AutoClaw 本身没有月度总量。
+    # 拿不到这个窗口时**不要**拿余额当分母（那会永远显示 100%），退回纯绝对值。
     peak = None
     try:
         win = magpie_quota_window("autoclaw-cn", "本轮消耗")
@@ -2717,8 +2719,8 @@ def inventory_autoclaw():
             peak = int(v)
     except Exception:
         pass
-    base = max(peak or 0, int(amount or 0))
-    if base > 0 and amount is not None and amount <= base:
+    base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None
+    if base and base > 0:
         inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
                       unit=unit, total=base, remaining=amount,
                       purchased=0, gifted=base, used=base - amount, basis=base,
@@ -3557,6 +3559,10 @@ def _merge_last_numbers(new, old):
     # quota_known=false 且没数字：这是"实时确认没有额度/套餐"的说明行，不是刷新失败，
     # 不能把旧数字抄回来再标"上次读数"（ZCode 名下没套餐时会被顶成旧余额）
     if new.get("quota_known") is False:
+        return new
+    # 本次明确给出了余额但**没有分母**（如 AutoClaw 拿不到本轮峰值、MiniMax 只给剩余）：
+    # 这是口径变化，不是刷新失败，抄回旧 total 会造出假的 100%（2026-12-01 踩过）
+    if new.get("remaining") is not None and new.get("total") is None:
         return new
     for field in ("unit", "total", "remaining", "purchased", "gifted", "used",
                   "quota_known", "expires"):

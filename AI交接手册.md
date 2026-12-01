@@ -35,6 +35,15 @@
 
 ## 变更记录
 
+### 2026-12-01 全量审计：没有分母就不编百分比（MiniMax / AutoClaw）
+
+- **起因**：WorkBuddy 修完周期包口径后，按要求把其余各家也审一遍。
+- **查出两处假 100%**：① MiniMax 接口只给 `total_remaining_amount`（剩余），旧代码把它同时当 `total` 和 `remaining`，永远 100%；② AutoClaw 拿不到 Magpie「本轮消耗」峰值时，兜底 `max(peak, 余额)` 又变成 `total = remaining`，同样 100%。
+- **改法**：两处都不再编分母——MiniMax `total=None`；AutoClaw 只有真拿到峰值才用百分比。`_merge_last_numbers()` 增加一条：本次给了余额但没有分母时**不抄回旧 total**（否则上一轮的假 100% 会被一直保留）。
+- **核对结果**：续杯与 Magpie 逐家对照——WorkBuddy 83/8846 ✓、Trae 3245/3500（差 6 分是刷新时点不同）、CodeArts 1.36/900 ✓、豆包 2/1400 ✓；MiniMax 剩余数两边一致（4600.32），但总量 16400 只有 Magpie 有（续杯只读官方接口，拿不到总量，所以只显示绝对值）。
+- **验证**：全量 `--balance-all` 后审计脚本无“总量=剩余”行；冒烟 27 项全过。
+- **对应 commit**：见 git log。
+
 ### 2026-12-01 WorkBuddy 积分与 Magpie 不一致：周期包按本周期剩余算
 
 - **报障**：续杯显示 WorkBuddy 589 分，Magpie 卡片 89.45。查下来续杯虚报了 500。
@@ -63,12 +72,5 @@
 - **最近模型**：只读 `~/.config/magpie/affinity.json`（`provider/model|session` 最新一条，12 小时内才认），按 provider 映射到盘查行 `model/model_at`；菜单第二行显示「最近模型 X」，正在消耗时橙色「模型 X」。覆盖 AutoClaw/CodeArts/豆包/WorkBuddy/Trae/MiniMax；Qoder 自选模型不在 affinity 里，ZCode 模型已在行名上，都不重复。
 - **验证**：真实数据渲染——AutoClaw「87% · 11137/12788 积分 · 最近模型 Auto」，注入燃烧数据后变橙色「模型 Auto」；WorkBuddy 显示「最近模型 deepseek-v4.1-flash」；`py_compile`、`swiftc -typecheck`、冒烟 23 项、手册体检全过。
 - **对应 commit**：`46accc2`（tag `v0.38.0`）。
-
-### 2026-11-28 续杯守卫：可判定的健康自检 + 修复白名单 + Qoder 定时自动化
-
-- **机制**：`tools/守卫.py` 做九项机械判定（进程、数据新鲜度、消耗数据过期、图标源、今日状态、台账完整性、版本与 tag、launchd、冒烟），输出 `OK/WARN/FIX_NEEDED` 行；FIX 行带白名单修复动作（restart/rescan/rebuild/icon/backfill/fixcode）。配套 Qoder 定时任务「续杯守卫」（ID `b9cc3f86`，每 30 分钟、Auto Approval、独立会话）：跑守卫 → 退出码 0 一句话汇报；2 就照 FIX 行逐条修复并复跑确认；1 只报告。铁律写死在提示词：不删盘查行、不碰 Magpie 凭据、不跑 install.sh、不动 launchd 定时任务、修复成功才允许 commit+tag。
-- **模型**：任务模型走 Magpie 新分组 `group/free-zero-guard`（0倍免费池 → 便宜优先兜底，order 路由；Qoder 目录键 `byok:magpie/group%2Ffree-zero-guard`）。
-- **验证**：全绿退出码 0；向 `积分盘查.json` 注入假图标路径后正确报 `[FIX_NEEDED]` 退出码 2 并给出修复动作，还原后复跑全绿。
-- **对应 commit**：见 git log（tag `v0.36.0`）。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->

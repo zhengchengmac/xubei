@@ -263,6 +263,15 @@ else
   bad "WorkBuddy 仍按整包 CapacityRemain 加总，周期包会虚报"
 fi
 
+# ㉑ 没有真实分母时不许编百分比（MiniMax 只给剩余、AutoClaw 拿不到本轮峰值都要显示绝对值）
+if grep -Fq 'total=None,' 领积分.py && \
+   grep -Fq 'base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None' 领积分.py && \
+   grep -Fq 'if new.get("remaining") is not None and new.get("total") is None:' 领积分.py; then
+  ok "无分母时不编百分比（MiniMax / AutoClaw 只显示绝对值）"
+else
+  bad "仍有把剩余当总量、编出假 100% 的路径"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
