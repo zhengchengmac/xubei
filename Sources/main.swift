@@ -466,12 +466,14 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 label = "最近一次（\(last.date)）"
             }
         }
+        // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
+        let unit = unitForService(svc, apps: apps)
         var text: String
         if let used = last.used {
             // used 是累计用量，不是"今天"的：写清楚，别把累计数当今日消耗
-            text = "\(display) 消耗：累计已用 \(Int(used)) 分，剩 \(Int(last.remaining)) 分"
+            text = "\(display) 消耗：累计已用 \(amountWithUnit(used, unit))，剩 \(amountWithUnit(last.remaining, unit))"
         } else {
-            text = "\(display) 消耗：\(label)剩 \(Int(last.remaining)) 分"
+            text = "\(display) 消耗：\(label)剩 \(amountWithUnit(last.remaining, unit))"
         }
         if snaps.count >= 2, let first = snaps.first,
            let a = dayFormat.date(from: first.date), let b = dayFormat.date(from: last.date) {
@@ -483,9 +485,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 burned = (first.remaining - last.remaining) / Double(span)   // 只有剩余数：减量=消耗
             }
             if burned > 0 {
-                text = String(format: "%@ 消耗：近 %d 天日均 %.0f 分，剩 %d 分大约够用 %d 天",
-                              display, span, burned, Int(last.remaining),
-                              Int(last.remaining / burned))
+                text = "\(display) 消耗：近 \(span) 天日均 \(amountWithUnit(burned, unit))，剩 \(amountWithUnit(last.remaining, unit)) 大约够用 \(Int(last.remaining / burned)) 天"
             }
         }
         burnLines.append(text)
@@ -646,6 +646,24 @@ func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
     case "Doubao": return "豆包工作"
     default: return svc
     }
+}
+
+/// 台账服务名 → 那一行自己的单位（Marvis 是 token、DeepSeek 是元、其余多为分）。
+/// 找不到就退回「分」——消耗行至少不会写出空单位。
+func unitForService(_ svc: String, apps: [InvApp]) -> String {
+    let key = LEDGER_SERVICE_KEY[svc] ?? svc.lowercased()
+    if let a = apps.first(where: { $0.key == key || $0.key.hasPrefix(key + "-") }),
+       let u = a.unit, !u.isEmpty, u != "%" {
+        return u
+    }
+    return "分"
+}
+
+/// 数值 + 单位：中文单位贴着写（25分、464积分），英文单位留一个空格（1000万 token）。
+func amountWithUnit(_ n: Double, _ unit: String) -> String {
+    let s = fmtAmount(n)
+    let cjk = unit.unicodeScalars.allSatisfy { $0.value > 0x2E80 }
+    return cjk ? "\(s)\(unit)" : "\(s) \(unit)"
 }
 
 /// 每家今天实际领到的积分：只认台账里单位是分的 grant / bonus，按本机日期归天。

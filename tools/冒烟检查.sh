@@ -283,6 +283,15 @@ else
   bad "Marvis 接入缺失，或出现了不该有的签到代码"
 fi
 
+# ㉓ 消耗行的单位跟各家自己走（Marvis=token、DeepSeek=元），不再写死「分」
+if grep -Fq "func unitForService" Sources/main.swift && \
+   grep -Fq "func amountWithUnit" Sources/main.swift && \
+   grep -Fq 'let unit = unitForService(svc, apps: apps)' Sources/main.swift; then
+  ok "消耗行按各家单位显示（分/积分/元/token）"
+else
+  bad "消耗行单位仍写死为「分」"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
