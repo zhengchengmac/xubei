@@ -35,6 +35,14 @@
 
 ## 变更记录
 
+### 2026-12-01 接入腾讯 Marvis（只读额度，无签到）
+
+- **为什么之前没显示**：续杯代码里根本没有 Marvis，Magpie 里有（腾讯 Marvis 令牌，1000 万 token，每日 0 点重置）。
+- **接入**：照 CodeArts 的模式只读 Magpie 的「令牌用量」窗口（`limit` + `display`；窗口没给 `amount`，从 `display`「10,000,000 可用 / 共 10,000,000」解析已用量）。`inventory_marvis()` + `BALANCE_REFRESH["marvis"]` + `SUPPORTED["com.tencent.mac.marvis"]` + 排序/今日实领映射。
+- **没有签到**：Marvis 插件只有额度查询，无 checkin 模块，所以只显示额度，不做领取。
+- **验证**：真实数据渲染 `100% · 1000 万 / 1000 万 token · 每日 12月2日 00:00 重置`；`py_compile`、`swiftc -typecheck`、冒烟 28 项全过。
+- **对应 commit**：见 git log。
+
 ### 2026-12-01 全量审计：没有分母就不编百分比（MiniMax / AutoClaw）
 
 - **起因**：WorkBuddy 修完周期包口径后，按要求把其余各家也审一遍。
@@ -65,12 +73,5 @@
 - **实现**：`splitApps()` 读 `hideOnePercent`（`UserDefaults`，另支持 `XUPEI_HIDE_1PCT=1` 环境变量，供 `--render-rows` 一次性进程测试）；判据 `quotaRatio(a) > 0 && <= 0.01`，正好 0% 本来就走 `appIsDead`。Qoder 桌面端在用那行不隐藏（身份标识）。
 - **验证**：注入 0.029% 的 ZCode 行——开关关主区显示、开则主区消失且进失效区；`swiftc -typecheck`、冒烟 24 项全过。
 - **对应 commit**：见 git log。
-
-### 2026-11-29 AutoClaw 显示百分比 + 每家显示最近用的模型
-
-- **AutoClaw 百分比**：它没有月度总量，原来只能显示绝对值。改用 Magpie「本轮消耗」窗口的 `limit` 当分母（= 自上次入账以来的峰值余额，和插件卡片同一笔账），`total=max(峰值, 余额)` 保证 ≤100%，实测 11137/12788=87%。**不要**拿“近 7 天活动入账”当分母：活动流水接口只留最近约 200 条，消耗多时覆盖不到 7 天，分母会偏小。
-- **最近模型**：只读 `~/.config/magpie/affinity.json`（`provider/model|session` 最新一条，12 小时内才认），按 provider 映射到盘查行 `model/model_at`；菜单第二行显示「最近模型 X」，正在消耗时橙色「模型 X」。覆盖 AutoClaw/CodeArts/豆包/WorkBuddy/Trae/MiniMax；Qoder 自选模型不在 affinity 里，ZCode 模型已在行名上，都不重复。
-- **验证**：真实数据渲染——AutoClaw「87% · 11137/12788 积分 · 最近模型 Auto」，注入燃烧数据后变橙色「模型 Auto」；WorkBuddy 显示「最近模型 deepseek-v4.1-flash」；`py_compile`、`swiftc -typecheck`、冒烟 23 项、手册体检全过。
-- **对应 commit**：`46accc2`（tag `v0.38.0`）。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->

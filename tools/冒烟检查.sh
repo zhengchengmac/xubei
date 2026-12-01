@@ -272,6 +272,17 @@ else
   bad "仍有把剩余当总量、编出假 100% 的路径"
 fi
 
+# ㉒ 腾讯 Marvis 只读接入：额度取自 Magpie「令牌用量」，没有签到通道
+if grep -Fq "def inventory_marvis" 领积分.py && \
+   grep -Fq 'magpie_quota_window("marvis", "令牌用量")' 领积分.py && \
+   grep -Fq '"marvis": inventory_marvis' 领积分.py && \
+   grep -Fq '"com.tencent.mac.marvis": ("marvis"' Sources/main.swift && \
+   ! grep -qE "def collect_marvis|marvis.*checkin" 领积分.py; then
+  ok "Marvis 只读接入（额度取自 Magpie，无签到）"
+else
+  bad "Marvis 接入缺失，或出现了不该有的签到代码"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

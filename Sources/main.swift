@@ -221,7 +221,6 @@ func expiryWhenText(_ when: Date, now: Date) -> String {
 /// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
 /// 现在写 expires_at 的家有 Qoder / MiniMax / CodeBuddy(WorkBuddy)，别家如实不带分数。
 let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy"]
-
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
     ledger.filter { $0.type == "grant" }
@@ -453,7 +452,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         return byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
     }
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis"] {
         let snaps = snapshots(svc)
         guard let last = snaps.last else { continue }
         // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
@@ -618,7 +617,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -675,7 +674,8 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     }
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
-                        "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao"]
+                        "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
+                        "marvis": "Marvis"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0
@@ -1446,6 +1446,7 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     // AutoClaw / CodeArts 的登录和刷新由 Magpie 独占，续杯只读它存好的 access
     "com.zhipuai.autoclaw2": ("autoclaw", "/Applications/AutoClaw2.app"),
     "com.huawei.codearts.agent": ("codearts", "/Applications/CodeArts Agent.app"),
+    "com.tencent.mac.marvis": ("marvis", "/Applications/Marvis.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。
