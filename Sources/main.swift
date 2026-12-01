@@ -815,9 +815,10 @@ func quotaTitle(rows: [InvApp]) -> String? {
 func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
     let sorted = apps.sorted(by: appSortLess)
     // 折叠口径（2026-11-26 使用者明确）：额度用完 / 过期 / 读不到的行一律收进
-    // 「已失效 / 读不到」，主区只留还能用的行。Qoder 的 keep 例外——桌面端正在用的
-    // 账号是身份标识，读不到也要留在主区让人看见。ZCode「当前在用」的模型用光了
-    // 照常折叠，菜单栏的 0% 警示不受影响（选行走 statusRows，不经过这里）。
+    // 「已失效 / 读不到」，主区只留还能用的行。
+    // Qoder 桌面端在用的账号：**读不到**时保留（身份标识），但**真的用完**（剩余 <= 0）
+    // 照常折叠（2026-12-01 使用者要求：0/2000 了就别占着主区）；菜单栏仍会显示它。
+    // ZCode「当前在用」的模型用光了同样照常折叠。
     let keep = qoderPrimary(apps)
     var active: [InvApp] = [], dead: [InvApp] = []
     // 环境变量 XUPEI_HIDE_1PCT=1 可强制打开（--render-rows 等一次性进程测试用，
@@ -825,7 +826,8 @@ func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
     let hideTiny = ProcessInfo.processInfo.environment["XUPEI_HIDE_1PCT"] == "1"
         || UserDefaults.standard.bool(forKey: "hideOnePercent")
     for a in sorted {
-        if appIsDead(a) && a.key != keep {
+        let exhausted = a.remaining.map { $0 <= 0 } ?? false
+        if appIsDead(a) && !(a.key == keep && !exhausted) {
             dead.append(a)
         } else if hideTiny, a.key != keep, let ratio = quotaRatio(a), ratio > 0, ratio <= 0.01 {
             // 开关打开：剩余 ≤1% 的行收进「已失效 / 读不到」，主区只留真正还能用的；

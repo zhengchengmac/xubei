@@ -246,6 +246,14 @@ else
   bad "≤1% 显示开关缺失"
 fi
 
+# ⑲ Qoder 桌面端在用账号：读不到时保留在主区（身份标识），但真的用完（剩余<=0）照常折叠
+if grep -Fq 'let exhausted = a.remaining.map { $0 <= 0 } ?? false' Sources/main.swift && \
+   grep -Fq 'appIsDead(a) && !(a.key == keep && !exhausted)' Sources/main.swift; then
+  ok "Qoder 在用账号用完会折叠（读不到仍保留）"
+else
+  bad "Qoder 在用账号用完仍占主区"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
