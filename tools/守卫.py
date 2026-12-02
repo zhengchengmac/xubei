@@ -133,8 +133,16 @@ def main():
         try:
             status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
             today = f"{datetime.now():%Y-%m-%d}"
-            claimed_names = {i["name"] for i in status.get("items") or []
-                             if i.get("state") in ("claimed", "already")}
+            # Qoder 场次每天 10:00（UTC+8）才刷新、定时轮 10:01 跑（领积分.py 同款口径）：
+            # 10:02 前它的 already 是昨天场次，不是漏账，不要求今天的 grant
+            now_hm = f"{datetime.now():%H:%M}"
+            claimed_names = set()
+            for i in status.get("items") or []:
+                if i.get("state") not in ("claimed", "already"):
+                    continue
+                if i.get("name") == "Qoder" and now_hm < "10:02":
+                    continue
+                claimed_names.add(i["name"])
             ledger_names = {"Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao"}
             counted = {}
             for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
