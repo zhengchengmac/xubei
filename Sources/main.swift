@@ -1707,7 +1707,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     let CAROUSEL_KEY = "menubarCarouselBurning"
+    let ICON_ONLY_KEY = "menubarIconOnly"
     let CAROUSEL_HOLD: TimeInterval = 3   // 每家停留约 3 秒，按 15 秒 tick 推进
+
+    var iconOnlyEnabled: Bool {
+        UserDefaults.standard.bool(forKey: ICON_ONLY_KEY)
+    }
+
+    /// 菜单栏文字的唯一出口：只显图标模式下统一置空，避免四处写入漏改。
+    func setMenubarTitle(_ text: String) {
+        status?.button?.title = iconOnlyEnabled ? "" : text
+    }
+
+    @objc func toggleIconOnly() {
+        UserDefaults.standard.set(!iconOnlyEnabled, forKey: ICON_ONLY_KEY)
+        rebuildMenu()
+        refresh()
+    }
 
     var carouselEnabled: Bool {
         UserDefaults.standard.bool(forKey: CAROUSEL_KEY)
@@ -1744,7 +1760,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             carouselLastAt = Date()
         }
         let app = burning[carouselIndex % burning.count]
-        status?.button?.title = quotaTitle(rows: [app]) ?? " —"
+        setMenubarTitle(quotaTitle(rows: [app]) ?? " —")
         setStatusIcon(app.app ?? appIconFallbackPath(app))
         return true
     }
@@ -1759,7 +1775,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             image.isTemplate = true
             status?.button?.image = image
         }
-        status?.button?.title = title
+        setMenubarTitle(title)
     }
 
     func buildStatusItem() -> NSStatusItem {
@@ -1876,10 +1892,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // （--dump 也用它们，报出来的就是这里显示的）
                 let rows = statusRows(key: key, apps: inv?.apps ?? [])
                 if rows.isEmpty {
-                    status?.button?.title = " —"
+                    setMenubarTitle(" —")
                     setStatusIcon(activePath)
                 } else {
-                    status?.button?.title = quotaTitle(rows: rows) ?? " —"
+                    setMenubarTitle(quotaTitle(rows: rows) ?? " —")
                     setStatusIcon(activePath ?? rows.first?.app)
                 }
             } else if allClaimed(snapshot, running: running, now: Date()) {
@@ -2105,6 +2121,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hideTiny.state = UserDefaults.standard.bool(forKey: "hideOnePercent") ? .on : .off
         hideTiny.toolTip = "勾上：剩余不足 1% 的行收进「已失效 / 读不到」，主区只留还能用的；取消：照常显示"
         actionRoot.addItem(hideTiny)
+        let iconOnly = NSMenuItem(title: "菜单栏只显示图标（不显示积分）",
+                                  action: #selector(toggleIconOnly), keyEquivalent: "")
+        iconOnly.target = self
+        iconOnly.state = iconOnlyEnabled ? .on : .off
+        iconOnly.toolTip = "勾上：菜单栏只留 Agent 图标，不写百分比/积分；取消：恢复显示数字"
+        actionRoot.addItem(iconOnly)
         actionRoot.addItem(action("看今天的记录", #selector(openLog), symbol: "doc.text"))
 
         menu.addItem(host("操作", symbol: "bolt", submenu: actionRoot))

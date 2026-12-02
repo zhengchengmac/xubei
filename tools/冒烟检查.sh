@@ -83,7 +83,8 @@ if ! grep -q "func quotaImage(" Sources/main.swift && \
    ! grep -q "func stackedQuotaImage(" Sources/main.swift && \
    ! grep -qE "= (quotaImage|stackedQuotaImage)\(" Sources/main.swift && \
    ! grep -q "AppleInterfaceThemeChangedNotification" Sources/main.swift && \
-   grep -Fq 'status?.button?.title = " ' Sources/main.swift; then
+   grep -Fq "func setMenubarTitle" Sources/main.swift && \
+   grep -Fq 'status?.button?.title = iconOnlyEnabled ? "" : text' Sources/main.swift; then
   ok "额度统一走系统 button.title，无自绘字色的旧逻辑"
 else
   bad "额度仍有自绘逻辑，或 button.title 缺失"
