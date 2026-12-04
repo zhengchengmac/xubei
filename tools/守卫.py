@@ -150,7 +150,20 @@ def main():
                     d = json.loads(raw)
                 except ValueError:
                     continue
-                if d.get("type") == "grant" and (d.get("date") or d.get("claimed_at") or "").startswith(today):
+                if d.get("type") != "grant":
+                    continue
+                # claimed_at 是 UTC（本地 00:01 领的账 = 前一天 16:01Z），换算本地日期再比对；
+                # 少数行只有 date（本地日期），没有 claimed_at 时直接用它
+                ts = str(d.get("claimed_at") or d.get("date") or "")
+                if not ts:
+                    continue
+                if "T" in ts and not ts.endswith("Z"):
+                    ts += "Z"   # 带时间但没时区标记的，按台账写入方口径当 UTC
+                try:
+                    local_day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+                except ValueError:
+                    local_day = ts[:10]
+                if local_day == today:
                     counted[d.get("service")] = counted.get(d.get("service"), 0) + 1
             svc_map = {"Qoder": "Qoder", "Trae": "Trae", "MiniMax": "MiniMax",
                        "WorkBuddy": "CodeBuddy", "AutoClaw": "AutoClaw",
