@@ -1641,8 +1641,35 @@ def minimax_call(token, method, path, body=None, raw=False):
     return data if raw else (data.get("data") or {})
 
 
+def magpie_minimax_inventory():
+    """MiniMax 的额度以 Magpie 的 Credits 窗口为准——和它卡片同一笔账。
+    limit=总量、amount=已用；Magpie 的 remaining 字段是百分比，不是额度，别拿它当数。
+    返回 True 表示已写入盘查行。"""
+    try:
+        win = magpie_quota_window("minimax-code", "Credits")
+    except Exception as e:
+        log(f"[MiniMax] Magpie 额度读不到：{e}")
+        return False
+    if not win:
+        return False
+    limit, used = win.get("limit"), win.get("amount")
+    if not isinstance(limit, (int, float)) or limit <= 0 or not isinstance(used, (int, float)):
+        return False
+    remain = max(0.0, float(limit) - float(used))
+    inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
+                  unit="分", total=limit, remaining=remain,
+                  purchased=0, gifted=limit, used=used, basis=limit,
+                  quota_known=True,
+                  note=f"与 Magpie 同步 · 已用 {used:.2f} / {limit:.0f} 分")
+    LEDGER_LINES.append(_balance_line("MiniMax", credits=remain))
+    return True
+
+
 def minimax_inventory(token):
-    """盘查行 + 余额快照；返回剩余总分（拿不到返回 None）。"""
+    """盘查行 + 余额快照；返回剩余总分（拿不到返回 None）。
+    优先用 Magpie 的口径（有总量），Magpie 不可用才回退官方接口（只给剩余，不编分母）。"""
+    if magpie_minimax_inventory():
+        return None
     try:
         info = minimax_call(token, "POST", "/matrix/api/v1/commerce/get_membership_info",
                             body={}, raw=True)
@@ -1671,7 +1698,9 @@ def minimax_inventory(token):
 
 
 def inventory_minimax():
-    """给菜单栏实时刷新用：只读余额，不签到。"""
+    """给菜单栏实时刷新用：只读余额，不签到。Magpie 优先，官方接口兜底。"""
+    if magpie_minimax_inventory():
+        return
     try:
         token = minimax_token()
     except RuntimeError as e:

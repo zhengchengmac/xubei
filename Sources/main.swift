@@ -574,11 +574,13 @@ func menuBarVisible(snapshot: Status?, now: Date, hasCampaign: Bool,
     shouldShow(snapshot, now: now) || revealRequested(now: now) || hasCampaign || hasExpiring
 }
 
-/// 数值统一给准确数；只有过亿/过百万才用「万/亿」缩写（MiniMax 12313 曾被压成「1 万」，使用者提出来了）
+/// 数值统一给准确数；只有过亿/过百万才用「万/亿」缩写（MiniMax 12313 曾被压成「1 万」，使用者提出来了）。
+/// 有小数就保留两位（581.68 不写成 582），整数才用 %.0f。
 func fmtAmount(_ n: Double) -> String {
     if n >= 100_000_000 { return String(format: "%.2f 亿", n / 100_000_000) }
     if n >= 1_000_000 { return String(format: "%.0f 万", n / 10_000) }
-    return String(format: "%.0f", n)
+    if abs(n - n.rounded()) < 0.005 { return String(format: "%.0f", n) }
+    return String(format: "%.2f", n)
 }
 
 /// 菜单栅格：自定义行要和系统菜单项（图标列≈18、标题列≈42）共用一套竖线，否则混排会错位
@@ -748,7 +750,7 @@ func zcodePrimary(_ apps: [InvApp]) -> String? {
 }
 
 /// 一行的剩余比例：有周期总量（或接口直接给 %）才算得出；
-/// 接口只给当前余额的（Trae / MiniMax）返回 nil，那种显示「N 分」，不编百分比。
+/// 没有可信总量的返回 nil（如 Magpie 不可用时的 MiniMax），那种显示「N 分」，不编百分比。
 func quotaRatio(_ app: InvApp) -> Double? {
     if app.unit == "%" { return max(0, min((app.remaining ?? 0) / 100, 1)) }
     let total = app.basis ?? app.total ?? 0
@@ -761,9 +763,11 @@ func quotaPercent(_ app: InvApp) -> Int? {
 }
 
 /// 正数但不足 1% 时显示「<1%」，不要四舍五入成 0%——0% 会让使用者误以为已经用光。
+/// 10% 以下保留一位小数（3.5% 不写成 4%，和 Magpie 卡片一致），10% 以上取整省宽度。
 func quotaPercentText(_ ratio: Double) -> String {
     let pct = max(0, min(ratio, 1)) * 100
     if pct > 0, pct < 1 { return "<1%" }
+    if pct < 10, abs(pct - pct.rounded()) >= 0.05 { return String(format: "%.1f%%", pct) }
     return String(format: "%.0f%%", pct)
 }
 

@@ -35,6 +35,13 @@
 
 ## 变更记录
 
+### 2026-12-03 MiniMax 与 Magpie 同步；百分比/金额保留小数
+
+- **需求**：MiniMax 的积分要以 Magpie 卡片为准（16,400 分母），并让进度条不再是满格。
+- **改法**：新增 `magpie_minimax_inventory()`，优先读 Magpie `minimax-code` 的「Credits」窗口（`limit`=总量、`amount`=已用，`remaining` 字段是百分比不能当额度）；`inventory_minimax()` 和签到后重读都走它，Magpie 不可用才回退官方接口（只给剩余、不编分母）。`quotaPercentText` 10% 以下保留一位小数（3.5% 不写成 4%），`fmtAmount` 有小数保留两位（581.68 不写成 582）。
+- **验证**：真实数据 `--balance minimax` → 15,916.95 / 16,400，渲染 `2.9% · 483.05 / 16400 分`，进度条一小截；`py_compile`、`swiftc -typecheck`、冒烟 31 项全过。
+- **对应 commit**：见 git log（tag `v0.42.0`）。
+
 ### 2026-12-02 操作菜单新增「菜单栏只显示图标」开关
 
 - **需求**：菜单栏空间紧张时只留 Agent 图标，不写百分比/积分。
@@ -65,13 +72,6 @@
 - **根因**：资源包有两个剩余字段——`CapacityRemain`（整包生命周期）、`CycleCapacityRemain`（本周期）。每月刷新的体验版 500 包本周期用光时 `CycleCapacityRemain=0` 而 `CapacityRemain=500`（下周期重置），续杯按前者加总就把这 500 当成现在可用。实测该包 `CycleCapacityUsed=500 / CycleCapacityRemain=0`，Magpie 的口径是对的。
 - **改法**：`pkg_remain()` 取 `CapacityRemain` 与 `CycleCapacityRemain` 的较小值（一次性包两者相等不受影响）。修后续杯 89/8841，与 Magpie 89.45/8841 一致（0.45 是接口取整）。
 - **验证**：`--balance codebuddy` 实跑；冒烟 26 项全过。
-- **对应 commit**：见 git log。
-
-### 2026-12-01 Qoder 桌面端在用账号用完也折叠
-
-- **报障**：`Qoder (2775) 0% · 0/2000 分 · 额度已用完` 还留在主区。原因：`splitApps` 对“桌面端在用账号”有折叠豁免（当初为“读不到也要看见当前登录是谁”），把用完也一起豁免了。
-- **改法**：豁免收窄——`读不到`仍保留在主区；`真的用完`（`remaining <= 0`）照常折进「已失效 / 读不到」，菜单栏那行仍显示它（身份标识不丢）。
-- **验证**：真实数据渲染——2775（0/5100）进失效区、2770 留在主区；`swiftc -typecheck`、冒烟 25 项全过。
 - **对应 commit**：见 git log。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->

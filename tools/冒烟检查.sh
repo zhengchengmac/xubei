@@ -293,6 +293,17 @@ else
   bad "消耗行单位仍写死为「分」"
 fi
 
+# ㉔ MiniMax 与 Magpie 同步：优先读 minimax-code 的 Credits 窗口；百分比一位小数、金额两位小数
+if grep -Fq "def magpie_minimax_inventory" 领积分.py && \
+   grep -Fq 'magpie_quota_window("minimax-code", "Credits")' 领积分.py && \
+   grep -Fq 'basis=limit' 领积分.py && \
+   grep -Fq 'String(format: "%.1f%%", pct)' Sources/main.swift && \
+   grep -Fq 'String(format: "%.2f", n)' Sources/main.swift; then
+  ok "MiniMax 与 Magpie 同步；百分比一位小数、金额两位小数"
+else
+  bad "MiniMax 未按 Magpie 口径同步，或缺小数精度"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
