@@ -62,7 +62,7 @@ PLIST
 PROJ=$(pwd)
 echo "$PROJ" > "$APP/Contents/Resources/project.path"
 
-# 内置定时领积分 LaunchAgent（SMAppService 托管，不再另建独立的 续杯领积分.app）
+# 为什么：定时领积分 LaunchAgent 内置到本 App 由 SMAppService 托管，不再另建独立的 ~/Applications/续杯领积分.app
 AGENT_PLIST="$APP/Contents/Library/LaunchAgents/com.eric.agent-points.plist"
 if [ -f com.eric.agent-points.plist ]; then
   sed "s|__PROJECT__|$PROJ|g" com.eric.agent-points.plist > "$AGENT_PLIST"
@@ -84,7 +84,7 @@ fi
 if [ -w /Applications ]; then
   rm -rf "$INSTALLED"
   ditto "$APP" "$INSTALLED" && echo "已同步到 $INSTALLED"
-  # 清掉工作区内的 build/续杯.app，避免聚焦（Spotlight）搜「续杯」出现重复图标
+  # 为什么：同步到 /Applications 后清理工作区内的 build/续杯.app，聚焦搜索（Spotlight）才只留唯一正式版、不出重复图标
   rm -rf "$APP"
   "$INSTALLED/Contents/MacOS/AgentPoints" --register-agent || true
 else

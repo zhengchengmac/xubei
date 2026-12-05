@@ -216,6 +216,7 @@ let expiryDayFormat: DateFormatter = {
     return f
 }()
 
+// 为什么：到期天数必须按本地时区自然日 startOfDay 算差值，直接按 UTC 或 86400 秒取整会导致跨零点少算/多算一天
 func daysUntil(_ when: Date, from now: Date) -> Int {
     let cal = Calendar.current
     return cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: when)).day ?? 0
@@ -230,6 +231,7 @@ func expiryWhenText(_ when: Date, now: Date) -> String {
     return "\(days) 天后"
 }
 
+// 为什么：每日/周期自动重置的额度（如 Marvis / ZCode）每天都距重置 ≤1 天，不能算作快过期作废，否则会让菜单栏永久常驻
 /// 是否属于 3 天内真正会过期作废且还有余额的额度：排除每日/周期重置项（如 Marvis / ZCode）。
 func isExpiringSoon(_ app: InvApp) -> Bool {
     guard let days = app.expires_days, days >= 0, days <= 3,
@@ -684,6 +686,7 @@ func menuBarVisible(snapshot: Status?, now: Date, hasCampaign: Bool,
     shouldShow(snapshot, now: now) || revealRequested(now: now) || hasCampaign || hasExpiring
 }
 
+// 为什么：带小数的额度（如 581.68）需保留两位小数而不是四舍五入成整数，与 Magpie 卡片保持同一精度
 /// 数值统一给准确数；只有过亿/过百万才用「万/亿」缩写（MiniMax 12313 曾被压成「1 万」，使用者提出来了）。
 /// 有小数就保留两位（581.68 不写成 582），整数才用 %.0f。
 func fmtAmount(_ n: Double) -> String {
@@ -872,6 +875,7 @@ func quotaPercent(_ app: InvApp) -> Int? {
     quotaRatio(app).map { Int(($0 * 100).rounded()) }
 }
 
+// 为什么：不足 1% 显示 <1% 防误判用光；10% 以下保留一位小数（如 3.5% 不写成 4%）避免低额度时精度跳变
 /// 正数但不足 1% 时显示「<1%」，不要四舍五入成 0%——0% 会让使用者误以为已经用光。
 /// 10% 以下保留一位小数（3.5% 不写成 4%，和 Magpie 卡片一致），10% 以上取整省宽度。
 func quotaPercentText(_ ratio: Double) -> String {
@@ -1872,6 +1876,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.bool(forKey: ICON_ONLY_KEY)
     }
 
+    // 为什么：菜单栏文字四处写入全部收口于此，开启「只显示图标」时统一置空防漏改；同时走系统 button.title 不自绘字色（防浅色偏好+深色菜单栏黑字黑底）
     /// 菜单栏文字的唯一出口：只显图标模式下统一置空，避免四处写入漏改。
     func setMenubarTitle(_ text: String) {
         status?.button?.title = iconOnlyEnabled ? "" : text
@@ -2223,6 +2228,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   (line.unit ?? "分") == "分" else { return sum }
             return sum + Double(line.amount ?? 0)
         }
+        // 为什么：累计已领优先直接汇总台账而非累加盘查行，防止 Qoder 多账号时盘查汇总漏算部分账号的历史已领积分
         let claimedTotal = ledgerClaimed > 0 ? ledgerClaimed : apps.compactMap { $0.claimed }.reduce(0, +)
         if claimedTotal > 0 {
             let since = inv?.claimed_since ?? ""

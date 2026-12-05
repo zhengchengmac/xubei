@@ -1681,6 +1681,7 @@ def minimax_call(token, method, path, body=None, raw=False):
     return data if raw else (data.get("data") or {})
 
 
+# 为什么：MiniMax 优先读 Magpie「Credits」窗口（limit=总量、amount=已用；remaining 字段是百分比绝不能当额度），Magpie 不可用才回退官方接口（只给剩余、不编分母）
 def magpie_minimax_inventory():
     """MiniMax 的额度以 Magpie 的 Credits 窗口为准——和它卡片同一笔账。
     limit=总量、amount=已用；Magpie 的 remaining 字段是百分比，不是额度，别拿它当数。
@@ -1719,6 +1720,7 @@ def minimax_inventory(token):
                 return float(v)
             except (TypeError, ValueError):
                 return None
+        # 为什么：MiniMax 官方接口只返回 total_remaining_amount（剩余），把它同时当 total 会造出假 100%，因此必须传 total=None 不编分母
         inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
                       unit="分", total=None,
                       remaining=num(s.get("total_remaining_amount")),
@@ -2368,6 +2370,7 @@ def _magpie_cache_clear():
         _MAGPIE_QUOTAS_CACHE["err"] = None
 
 
+# 为什么：--balance-all 并发刷新多家时都会读同一份本机 /v1/magpie/quotas，进程内 5 秒短缓存可合并重复请求，且签到后用 _magpie_cache_clear() 主动失效
 def magpie_quota_windows(provider, ttl=5.0):
     """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口，单轮短缓存合并重复请求）。"""
     with _MAGPIE_LOCK:
@@ -2824,6 +2827,7 @@ def inventory_autoclaw():
             peak = int(v)
     except Exception:
         pass
+    # 为什么：AutoClaw 拿不到 Magpie「本轮消耗」峰值时禁止用 max(peak, 余额) 兜底，否则 total=remaining 会变成假 100%，只能退回绝对值
     base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None
     cred_text = ("" if left is None else
                  (" · 凭据已过期，等 Magpie 刷新" if left <= 0 else f" · 凭据剩 {left:.0f} 小时"))
@@ -2944,6 +2948,7 @@ def inventory_codearts():
         LEDGER_LINES.append(_balance_line("CodeArts", credits=remain))
 
 
+# 为什么：腾讯 Marvis 插件只有额度查询无签到模块，故只读 Magpie「令牌用量」；该窗口不给 amount 字段，需从 display 文本反算已用量
 def inventory_marvis():
     """腾讯 Marvis 令牌：只读 Magpie 报的额度（每天 0 点重置），没有签到通道。
     Magpie 的窗口只有 limit/display，没给 amount/used，所以按 display 解析已用量；
@@ -3723,8 +3728,7 @@ def _merge_last_numbers(new, old):
     # 不能把旧数字抄回来再标"上次读数"（ZCode 名下没套餐时会被顶成旧余额）
     if new.get("quota_known") is False:
         return new
-    # 本次明确给出了余额但**没有分母**（如 AutoClaw 拿不到本轮峰值、MiniMax 只给剩余）：
-    # 这是口径变化，不是刷新失败，抄回旧 total 会造出假的 100%（2026-12-01 踩过）
+    # 为什么：本次明确给出了余额但没有分母（如 AutoClaw 拿不到本轮峰值、MiniMax 只给剩余），属于口径变化而非刷新失败，抄回旧 total 会造出假 100% 且一直散不掉
     if new.get("remaining") is not None and new.get("total") is None:
         return new
     for field in ("unit", "total", "remaining", "purchased", "gifted", "used",
@@ -4034,6 +4038,7 @@ BALANCE_REFRESH = {
 }
 
 
+# 为什么：前台 15 秒刷新与后台 60 秒轮询共用 10~120 秒窗口，防止高频 15 秒刷新因间隔短把正在消耗状态错误归零
 def _recent_burn_ratio(new, old, now):
     """近期消耗速度：用相邻两次剩余额度的下降比例，折算成“当前余额每小时消耗多少”。
     兼容前台 15 秒刷新与后台 60 秒轮询（10~120 秒内的真实下降）；额度上涨、刷新中断或读数缺失都不算正在消耗。"""

@@ -1,0 +1,21 @@
+set shell := ["/bin/bash", "-cu"]
+
+default:
+    @{{just_executable()}} --list
+
+# 统一门禁（全程只读，不碰 /Applications 与 launchd）
+check: lint test secrets
+
+# 静态检查：Shell 脚本（shellcheck error 级）+ Python 致命错误（ruff）+ LaunchAgent plist 校验
+lint:
+    /opt/homebrew/bin/shellcheck -S error build.sh install.sh tools/冒烟检查.sh 导入桌面端Qoder账号.command
+    /opt/homebrew/bin/ruff check --isolated --select E9,F63,F7,F82 领积分.py tools/守卫.py
+    plutil -lint com.eric.agent-points.plist
+
+# 仓库冒烟与回归闸门（Python 语法 + Swift -typecheck + 33 项业务不变量）
+test:
+    bash tools/冒烟检查.sh
+
+# 密钥扫描（仅扫 staged，提交前防泄露）
+secrets:
+    /opt/homebrew/bin/gitleaks git --staged --no-banner .
