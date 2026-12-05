@@ -35,6 +35,13 @@
 
 ## 变更记录
 
+### 2026-12-06 全量 Bug 修复、性能优化与环境收尾
+
+- **环境**：重建 `.venv`（清掉旧路径 `自动领积分/.venv`，装 `pycryptodome`）；更新 `/Users/eric/Applications/续杯领积分.app` 内 `com.eric.agent-points.plist` 日志路径至 `/Users/eric/软件开发/效率工具/续杯/定时.log` 并重载 SMAppService 定时任务。
+- **P0/P1 修复**：修 OpenCode Go `http()` 三元组解包、前台 15s 刷新 `_recent_burn_ratio` 归零、台账 `累计已领` 漏算 Qoder 7,200 分（Swift 直接从台账汇总，盘查按账号挂 `claimed`）、到期日期 UTC 转本地时区与自然日差、AutoClaw 签到失败状态与实际奖励、每日重置额度（Marvis/ZCode）不触发快到期常驻、Qoder 消耗行按账号分列、菜单栏轮播 3 秒定时器与可见/闪烁联动；补齐 WorkBuddy 0 余额、DeepSeek 无分母、Marvis 占位单位、`_merge_last_numbers` 字段、Qoder 直连异常处理与 `CREDITS` 区分、ZCode 多套餐循环、MiniMax 缺 `expire_at_ms` 记账、AutoClaw/CodeArts 去重、凭据过期文案、敏感文件 `0600` 原子写、Magpie 模型匹配、`SUPPORTED` 豆包工作、闪烁首帧/调频/释放、`importQoderNow` 失败文案、`--dump` 无分母余额，以及 `导入桌面端Qoder账号.command`、`tools/守卫.py`、`tools/冒烟检查.sh`。
+- **性能优化**：台账历史余额按日归档压缩（7,848 → 560 行，1.3 MB → 93 KB，先备 `.bak`）、Swift 台账 mtime/size 缓存 + 图标缓存 + 复用 decoder/formatter、Magpie `/v1/magpie/quotas` 进程内短缓存与 `--balance-all` 并发（2.75 秒完成全量 12 家）、近 7 天含入账日均消耗、日志超 1 MB 轮转 `.1`。
+- **验证**：`tools/冒烟检查.sh` 33 项全过、`swiftc -typecheck` / `py_compile` 全过、Python 单元测试全过、`tools/守卫.py` 全 OK、`快照.sh 续杯` + `./build.sh` 同步 `/Applications/续杯.app` 并重载常驻、`--dump` / `--dump-menu` 核对通过。
+
 ### 2026-12-03 MiniMax 与 Magpie 同步；百分比/金额保留小数
 
 - **需求**：MiniMax 的积分要以 Magpie 卡片为准（16,400 分母），并让进度条不再是满格。
@@ -64,14 +71,6 @@
 - **改法**：两处都不再编分母——MiniMax `total=None`；AutoClaw 只有真拿到峰值才用百分比。`_merge_last_numbers()` 增加一条：本次给了余额但没有分母时**不抄回旧 total**（否则上一轮的假 100% 会被一直保留）。
 - **核对结果**：续杯与 Magpie 逐家对照——WorkBuddy 83/8846 ✓、Trae 3245/3500（差 6 分是刷新时点不同）、CodeArts 1.36/900 ✓、豆包 2/1400 ✓；MiniMax 剩余数两边一致（4600.32），但总量 16400 只有 Magpie 有（续杯只读官方接口，拿不到总量，所以只显示绝对值）。
 - **验证**：全量 `--balance-all` 后审计脚本无“总量=剩余”行；冒烟 27 项全过。
-- **对应 commit**：见 git log。
-
-### 2026-12-01 WorkBuddy 积分与 Magpie 不一致：周期包按本周期剩余算
-
-- **报障**：续杯显示 WorkBuddy 589 分，Magpie 卡片 89.45。查下来续杯虚报了 500。
-- **根因**：资源包有两个剩余字段——`CapacityRemain`（整包生命周期）、`CycleCapacityRemain`（本周期）。每月刷新的体验版 500 包本周期用光时 `CycleCapacityRemain=0` 而 `CapacityRemain=500`（下周期重置），续杯按前者加总就把这 500 当成现在可用。实测该包 `CycleCapacityUsed=500 / CycleCapacityRemain=0`，Magpie 的口径是对的。
-- **改法**：`pkg_remain()` 取 `CapacityRemain` 与 `CycleCapacityRemain` 的较小值（一次性包两者相等不受影响）。修后续杯 89/8841，与 Magpie 89.45/8841 一致（0.45 是接口取整）。
-- **验证**：`--balance codebuddy` 实跑；冒烟 26 项全过。
 - **对应 commit**：见 git log。
 
 <!-- 变更记录只留最近 5 条，更早的查 git log -->

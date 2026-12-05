@@ -14,42 +14,49 @@ set -u
 cd "$(dirname "$0")/.." || { echo "冒烟失败：进不去项目根目录"; exit 1; }
 
 PY=/opt/homebrew/bin/python3
+[ -x "$PY" ] || PY="$(command -v python3 || true)"
+if [ -z "$PY" ]; then
+  echo "冒烟失败：找不到 python3"
+  exit 1
+fi
 FAIL=0
 ok()  { echo "  [OK] $1"; }
 bad() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 echo "【续杯 冒烟检查】$(date '+%Y-%m-%d %H:%M:%S')"
 
-# ① Python 主程序语法（只 compile，不执行、不写 __pycache__）
-if [ -f 领积分.py ]; then
-  if "$PY" - 领积分.py <<'PY'
+# ① Python 主程序与守卫脚本语法（只 compile，不执行、不写 __pycache__）
+for pf in 领积分.py tools/守卫.py; do
+  if [ -f "$pf" ]; then
+    if "$PY" - "$pf" <<'PY'
 import sys
 p = sys.argv[1]
 compile(open(p, encoding="utf-8").read(), p, "exec")
 PY
-  then
-    ok "领积分.py 语法通过（$(wc -l < 领积分.py | tr -d ' ') 行）"
+    then
+      ok "$pf 语法通过（$(wc -l < "$pf" | tr -d ' ') 行）"
+    else
+      bad "$pf 语法不过"
+    fi
   else
-    bad "领积分.py 语法不过"
+    bad "缺 $pf"
   fi
-else
-  bad "缺 领积分.py"
-fi
+done
 
-# ② Swift 菜单栏主程序语法（-parse 不编译、不签名、不产出）
+# ② Swift 菜单栏主程序语法与类型检查（-typecheck 不产出二进制、不签名）
 if [ -f Sources/main.swift ]; then
-  if swiftc -parse Sources/main.swift >/tmp/xubei-smoke-parse.err 2>&1; then
-    ok "Sources/main.swift 语法通过"
+  if swiftc -typecheck Sources/main.swift >/tmp/xubei-smoke-parse.err 2>&1; then
+    ok "Sources/main.swift 语法与类型检查通过"
   else
-    bad "Sources/main.swift 语法不过：$(head -3 /tmp/xubei-smoke-parse.err | tr '\n' ' ')"
+    bad "Sources/main.swift 语法或类型检查不过：$(head -3 /tmp/xubei-smoke-parse.err | tr '\n' ' ')"
   fi
   rm -f /tmp/xubei-smoke-parse.err
 else
   bad "缺 Sources/main.swift"
 fi
 
-# ③ 两个安装/构建脚本的 bash 语法（只 -n，不执行）
-for f in build.sh install.sh; do
+# ③ 安装/构建/导入脚本的 bash 语法（只 -n，不执行）
+for f in build.sh install.sh 导入桌面端Qoder账号.command; do
   if [ -f "$f" ]; then
     if bash -n "$f"; then ok "$f 语法通过"; else bad "$f 语法不过"; fi
   else
@@ -99,7 +106,7 @@ else
   bad "今日实领积分读数缺失"
 fi
 
-# ⑦ ZCode 双模型只显示「当前在用」的那个（2026-11-26 使用者切到 5.3-Flash 后，菜单栏还显示 5.4 的 0%）
+# ⑧ ZCode 双模型只显示「当前在用」的那个（2026-11-26 使用者切到 5.3-Flash 后，菜单栏还显示 5.4 的 0%）
 #    采集器按最近任务的模型给那行标 current，App 用 zcodePrimary 选行；读不到才回退「更紧张的那个」
 if grep -q "def zcode_current_model" 领积分.py && \
    grep -q "current=is_current" 领积分.py && \
@@ -112,7 +119,7 @@ else
   bad "ZCode 当前行识别缺失，或菜单栏选行/文字不再是唯一入口"
 fi
 
-# ⑧ 没打开任何受支持 App 时也要实时读额度：后台 60 秒整轮刷一次（2026-11-27）
+# ⑨ 没打开任何受支持 App 时也要实时读额度：后台 60 秒整轮刷一次（2026-11-27）
 #    额度是接口读的，App 没开也照扣；只靠每天 3 次定时轮会晚几小时才发现被消耗
 if grep -Fq 'if "--balance-all" in sys.argv' 领积分.py && \
    grep -Fq "def refresh_balance(keys)" 领积分.py && \
@@ -124,7 +131,7 @@ else
   bad "后台整轮余额刷新缺失，没打开的 App 会停在每天 3 次定时轮"
 fi
 
-# ⑨ AutoClaw / CodeArts 只读 Magpie 已存凭据，不许自己登录或刷新（一次性 refresh token 会互相踢下线）
+# ⑩ AutoClaw / CodeArts 只读 Magpie 已存凭据，不许自己登录或刷新（一次性 refresh token 会互相踢下线）
 if grep -Fq "def collect_autoclaw" 领积分.py && \
    grep -Fq "def collect_codearts" 领积分.py && \
    grep -Fq "def magpie_auth" 领积分.py && \
@@ -136,7 +143,7 @@ else
   bad "AutoClaw / CodeArts 采集器缺失，或出现了自己刷新令牌的代码"
 fi
 
-# ⑩ 豆包工作只读：签到接口从网页侧调会被拒（710010702）且失败那一下会作废当天额度，
+# ⑪ 豆包工作只读：签到接口从网页侧调会被拒（710010702）且失败那一下会作废当天额度，
 #    所以绝不代签——只从 Magpie 读额度和「今日签没签」，没签时提醒去豆包电脑版点
 if grep -Fq "def inventory_doubao" 领积分.py && \
    grep -Fq 'magpie_quota_windows("doubao")' 领积分.py && \
@@ -149,7 +156,7 @@ else
   bad "豆包工作出现了代签代码，或只读读数缺失——代签会作废当天额度"
 fi
 
-# ⑪ 豆包在电脑版签过之后，续杯要自动把当日奖励记进台账（今日实领靠它显示）。
+# ⑫ 豆包在电脑版签过之后，续杯要自动把当日奖励记进台账（今日实领靠它显示）。
 #    金额按官方规则：周一 400、其余 200；grant_id 带日期，同一天只记一条。
 if grep -Fq "def record_doubao_grant" 领积分.py && \
    grep -Fq "if signed:" 领积分.py && \
@@ -161,7 +168,7 @@ else
   bad "豆包签到入账逻辑缺失，今日实领会一直显示 0"
 fi
 
-# ⑫ 已领结果必须在余额盘查前落盘：否则盘查一崩，领取成功也会丢台账。
+# ⑬ 已领结果必须在余额盘查前落盘：否则盘查一崩，领取成功也会丢台账。
 #    落盘后还要清空内存，后面 write_status 再刷一次不能把同一批写两遍。
 if "$PY" - <<'PY'
 from pathlib import Path
@@ -177,7 +184,7 @@ else
   bad "领取结果落盘时机或内存清理缺失，会重现已领积分丢台账"
 fi
 
-# ⑬ 正数但不足 1% 显示「<1%」，不能四舍五入成 0% 让使用者误以为已经用光。
+# ⑭ 正数但不足 1% 显示「<1%」，不能四舍五入成 0% 让使用者误以为已经用光。
 if grep -Fq "func quotaPercentText" Sources/main.swift && \
    grep -Fq 'return "<1%"' Sources/main.swift && \
    grep -Fq "func addPercent" Sources/main.swift; then
@@ -186,7 +193,7 @@ else
   bad "不足 1% 仍会被四舍五入成 0%，误导为已经用光"
 fi
 
-# ⑭ 正在消耗的整行闪烁：图标 + 名称 + 数值同步闪，相位挂全局时钟（行重建不归零）；
+# ⑮ 正在消耗的整行闪烁：图标 + 名称 + 数值同步闪，相位挂全局时钟（行重建不归零）；
 #    前台那家正在消耗时菜单栏图标也同步闪。数据过期 120 秒自动停。
 if grep -Fq "def _recent_burn_ratio" 领积分.py && \
    grep -Fq 'new["burn_ratio"] = burn' 领积分.py && \
@@ -204,7 +211,7 @@ else
   bad "整行闪烁缺少小字或进度条，或菜单栏同步缺失"
 fi
 
-# ⑮ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
+# ⑯ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
 #    任务签到（annual 钱包）的 200 由独立的 grant_id 记账，不会在活动流水里重复入账。
 if grep -Fq "def _autoclaw_active_call" 领积分.py && \
    grep -Fq '"X-Channel": "AutoClaw20"' 领积分.py && \
@@ -216,7 +223,7 @@ else
   bad "AutoClaw 活跃奖励触发或去重缺失：指纹不对不发奖励，annual 流水会重复记账"
 fi
 
-# ⑯ 菜单栏轮播开关：操作菜单里有勾选项，开=前台没在用时轮播消耗中的 Agent（UserDefaults 记忆）
+# ⑰ 菜单栏轮播开关：操作菜单里有勾选项，开=前台没在用时轮播消耗中的 Agent（UserDefaults 记忆）
 if grep -Fq "func rotateBurningAgent" Sources/main.swift && \
    grep -Fq "func toggleCarousel" Sources/main.swift && \
    grep -Fq '菜单栏轮播消耗中的 Agent' Sources/main.swift && \
@@ -226,7 +233,7 @@ else
   bad "菜单栏轮播开关缺失"
 fi
 
-# ⑰ AutoClaw 百分比用「本轮峰值」做分母；行内“最近模型/模型”来自 Magpie affinity（只读）
+# ⑱ AutoClaw 百分比用「本轮峰值」做分母；行内“最近模型/模型”来自 Magpie affinity（只读）
 if grep -Fq 'magpie_quota_window("autoclaw-cn", "本轮消耗")' 领积分.py && \
    grep -Fq 'def attach_recent_models' 领积分.py && \
    grep -Fq 'MAGPIE_AFFINITY' 领积分.py && \
@@ -237,7 +244,7 @@ else
   bad "AutoClaw 百分比分母或模型字段缺失"
 fi
 
-# ⑱ 操作菜单可开关「隐藏剩余 ≤1% 的额度行」（默认关=照常显示；开=收进失效区）
+# ⑲ 操作菜单可开关「隐藏剩余 ≤1% 的额度行」（默认关=照常显示；开=收进失效区）
 if grep -Fq "func toggleHideTiny" Sources/main.swift && \
    grep -Fq '隐藏剩余 ≤1% 的额度行' Sources/main.swift && \
    grep -Fq 'hideOnePercent' Sources/main.swift && \
@@ -247,7 +254,7 @@ else
   bad "≤1% 显示开关缺失"
 fi
 
-# ⑲ Qoder 桌面端在用账号：读不到时保留在主区（身份标识），但真的用完（剩余<=0）照常折叠
+# ⑳ Qoder 桌面端在用账号：读不到时保留在主区（身份标识），但真的用完（剩余<=0）照常折叠
 if grep -Fq 'let exhausted = a.remaining.map { $0 <= 0 } ?? false' Sources/main.swift && \
    grep -Fq 'appIsDead(a) && !(a.key == keep && !exhausted)' Sources/main.swift; then
   ok "Qoder 在用账号用完会折叠（读不到仍保留）"
@@ -255,7 +262,7 @@ else
   bad "Qoder 在用账号用完仍占主区"
 fi
 
-# ⑳ WorkBuddy 周期包按本周期剩余（CycleCapacityRemain）算，不能拿整包生命周期 CapacityRemain 虚报
+# ㉑ WorkBuddy 周期包按本周期剩余（CycleCapacityRemain）算，不能拿整包生命周期 CapacityRemain 虚报
 if grep -Fq 'def pkg_remain(p):' 领积分.py && \
    grep -Fq 'p.get("CycleCapacityRemain")' 领积分.py && \
    grep -Fq 'return min(vals) if vals else 0' 领积分.py; then
@@ -264,7 +271,7 @@ else
   bad "WorkBuddy 仍按整包 CapacityRemain 加总，周期包会虚报"
 fi
 
-# ㉑ 没有真实分母时不许编百分比（MiniMax 只给剩余、AutoClaw 拿不到本轮峰值都要显示绝对值）
+# ㉒ 没有真实分母时不许编百分比（MiniMax 只给剩余、AutoClaw 拿不到本轮峰值都要显示绝对值）
 if grep -Fq 'total=None,' 领积分.py && \
    grep -Fq 'base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None' 领积分.py && \
    grep -Fq 'if new.get("remaining") is not None and new.get("total") is None:' 领积分.py; then
@@ -273,7 +280,7 @@ else
   bad "仍有把剩余当总量、编出假 100% 的路径"
 fi
 
-# ㉒ 腾讯 Marvis 只读接入：额度取自 Magpie「令牌用量」，没有签到通道
+# ㉓ 腾讯 Marvis 只读接入：额度取自 Magpie「令牌用量」，没有签到通道
 if grep -Fq "def inventory_marvis" 领积分.py && \
    grep -Fq 'magpie_quota_window("marvis", "令牌用量")' 领积分.py && \
    grep -Fq '"marvis": inventory_marvis' 领积分.py && \
@@ -284,7 +291,7 @@ else
   bad "Marvis 接入缺失，或出现了不该有的签到代码"
 fi
 
-# ㉓ 消耗行的单位跟各家自己走（Marvis=token、DeepSeek=元），不再写死「分」
+# ㉔ 消耗行的单位跟各家自己走（Marvis=token、DeepSeek=元），不再写死「分」
 if grep -Fq "func unitForService" Sources/main.swift && \
    grep -Fq "func amountWithUnit" Sources/main.swift && \
    grep -Fq 'let unit = unitForService(svc, apps: apps)' Sources/main.swift; then
@@ -293,7 +300,7 @@ else
   bad "消耗行单位仍写死为「分」"
 fi
 
-# ㉔ MiniMax 与 Magpie 同步：优先读 minimax-code 的 Credits 窗口；百分比一位小数、金额两位小数
+# ㉕ MiniMax 与 Magpie 同步：优先读 minimax-code 的 Credits 窗口；百分比一位小数、金额两位小数
 if grep -Fq "def magpie_minimax_inventory" 领积分.py && \
    grep -Fq 'magpie_quota_window("minimax-code", "Credits")' 领积分.py && \
    grep -Fq 'basis=limit' 领积分.py && \

@@ -131,9 +131,15 @@ let dayFormat: DateFormatter = {
     return f
 }()
 
-let stampFormat: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
+let isoStampFormat: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+let isoFractionalStampFormat: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return f
 }()
 
@@ -184,14 +190,15 @@ func notifyNewCampaigns(_ fresh: [Campaign]) {
 
 
 func parseStamp(_ text: String) -> Date? {
-    // 服务端给的是带微秒的 ISO 串（UTC），截到秒再解析；
+    // 带时区偏移（Z / +08:00 / -05:00 等，含或不含小数秒）统一由 ISO8601DateFormatter 解析；
     // WorkBuddy 签到写回的 expires_at 是空格分隔的本地时间（2026-12-04 18:14:44），
-    // 没有时区标记，按本地时间解析——当 UTC 会差 8 小时，把今天的到期显示成别的日子
-    let head = String(text.prefix(19)).replacingOccurrences(of: " ", with: "T")
-    if text.count > 19, text.hasSuffix("Z") || text.dropFirst(19).contains("+") || text.dropFirst(19).contains("-") {
-        return stampFormat.date(from: head + "Z")
+    // 没有时区标记，走 localStampFormat 按本地时间解析。
+    let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: " ", with: "T")
+    if let dt = isoFractionalStampFormat.date(from: normalized) ?? isoStampFormat.date(from: normalized) {
+        return dt
     }
-    localStampFormat.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+    let head = String(normalized.prefix(19))
     return localStampFormat.date(from: head)
 }
 
@@ -209,13 +216,25 @@ let expiryDayFormat: DateFormatter = {
 }()
 
 func daysUntil(_ when: Date, from now: Date) -> Int {
-    Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
+    let cal = Calendar.current
+    return cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: when)).day ?? 0
 }
 
-/// 哪天到期/还有几天：当天写「今天」，过期的写「已过期」，这里的口径和「到期与活动」那几行保持一致
+/// 哪天到期/还有几天：按自然日差计算（当天写「今天」，过期写「已过期」）
 func expiryWhenText(_ when: Date, now: Date) -> String {
-    if Calendar.current.isDate(when, inSameDayAs: now) { return "今天" }
-    return "\(max(daysUntil(when, from: now), 1)) 天后"
+    let days = daysUntil(when, from: now)
+    if days <= 0 {
+        return Calendar.current.isDate(when, inSameDayAs: now) ? "今天" : "已过期"
+    }
+    return "\(days) 天后"
+}
+
+/// 是否属于 3 天内真正会过期作废且还有余额的额度：排除每日/周期重置项（如 Marvis / ZCode）。
+func isExpiringSoon(_ app: InvApp) -> Bool {
+    guard let days = app.expires_days, days >= 0, days <= 3,
+          (app.remaining ?? 0) > 0 else { return false }
+    if let exp = app.expires, exp.contains("重置") { return false }
+    return true
 }
 
 /// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
@@ -305,21 +324,27 @@ func modelEndDate(_ model: FreeModel) -> Date? {
 
 func modelDaysLeft(_ model: FreeModel, now: Date) -> Int? {
     guard let end = modelEndDate(model), end > now else { return nil }
-    return Calendar.current.dateComponents([.day], from: now, to: end).day
+    return max(0, daysUntil(end, from: now))
 }
+
+let sharedDecoder = JSONDecoder()
 
 func loadStatus() -> Status? {
     guard let data = FileManager.default.contents(atPath: STATUS_JSON) else { return nil }
-    return try? JSONDecoder().decode(Status.self, from: data)
+    return try? sharedDecoder.decode(Status.self, from: data)
 }
 
 func loadInventory() -> Inventory? {
     guard let data = FileManager.default.contents(atPath: INVENTORY),
-          let inv = try? JSONDecoder().decode(Inventory.self, from: data) else { return nil }
+          let inv = try? sharedDecoder.decode(Inventory.self, from: data) else { return nil }
     return inv
 }
 
+private var iconCache: [String: NSImage] = [:]
+
 func appIcon(_ path: String, size: CGFloat = 18) -> NSImage? {
+    let cacheKey = "\(path)|\(Int(size * 10))"
+    if let cached = iconCache[cacheKey] { return cached }
     guard FileManager.default.fileExists(atPath: path) else { return nil }
     let source = NSWorkspace.shared.icon(forFile: path)
     let points = NSSize(width: size, height: size)
@@ -345,14 +370,31 @@ func appIcon(_ path: String, size: CGFloat = 18) -> NSImage? {
     NSGraphicsContext.restoreGraphicsState()
     let image = NSImage(size: points)
     image.addRepresentation(rep)
+    iconCache[cacheKey] = image
     return image
 }
 
+private var ledgerCacheKey: (mtime: Date, size: UInt64)?
+private var ledgerCacheValue: [LedgerLine] = []
+
 func loadLedger() -> [LedgerLine] {
-    guard let text = try? String(contentsOfFile: LEDGER, encoding: .utf8) else { return [] }
-    return text.split(separator: "\n").compactMap {
-        try? JSONDecoder().decode(LedgerLine.self, from: Data($0.utf8))
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: LEDGER),
+          let mtime = attrs[.modificationDate] as? Date,
+          let size = attrs[.size] as? UInt64 else {
+        ledgerCacheKey = nil
+        ledgerCacheValue = []
+        return []
     }
+    if let key = ledgerCacheKey, key.mtime == mtime, key.size == size {
+        return ledgerCacheValue
+    }
+    guard let text = try? String(contentsOfFile: LEDGER, encoding: .utf8) else { return [] }
+    let parsed = text.split(separator: "\n").compactMap {
+        try? sharedDecoder.decode(LedgerLine.self, from: Data($0.utf8))
+    }
+    ledgerCacheKey = (mtime, size)
+    ledgerCacheValue = parsed
+    return parsed
 }
 
 func stateWord(_ state: String) -> String {
@@ -395,20 +437,17 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     if grants.isEmpty {
         lines[1] = "到期：台账里还没有未过期的领取记录"
     } else {
-        let df = DateFormatter()
-        df.dateFormat = "M月d日"
         var groups: [String: [(Date, Int)]] = [:]
         for (svc, when, amount) in grants { groups[svc, default: []].append((when, amount)) }
         // 每家一行：合成一行会被菜单宽度截断，拆开也更易扫读
         var expiryLines: [(Date, String)] = []
         for (svc, items) in groups {
             let soon = items.map { $0.0 }.min()!
-            let days = Calendar.current.dateComponents([.day], from: now, to: soon).day ?? 0
-            let whenText = Calendar.current.isDate(soon, inSameDayAs: now) ? "今天" : "\(max(days, 1)) 天后"
+            let whenText = expiryWhenText(soon, now: now)
             let total = items.reduce(0) { $0 + $1.1 }
             // 最早这一笔自己的分数写在日期后面：只写日期会让人以为整家都是那天到期
             let soonAmount = items.first(where: { $0.0 == soon })?.1 ?? 0
-            expiryLines.append((soon, "\(serviceDisplayName(svc, apps: apps)) 最早 \(df.string(from: soon)) \(soonAmount) 分到期"
+            expiryLines.append((soon, "\(serviceDisplayName(svc, apps: apps)) 最早 \(expiryDayFormat.string(from: soon)) \(soonAmount) 分到期"
                 + "（\(whenText)，共 \(items.count) 笔 \(total) 分）"))
         }
         let joined = expiryLines.sorted { $0.0 < $1.0 }.map { $0.1 }
@@ -416,31 +455,84 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         lines.append(contentsOf: joined.dropFirst())
         // 逐笔到期：按到期日排好，直接告诉使用者「先花哪一笔」，不再把后面的笔数
         // 压成「N 笔 X 分」——台账里 53 笔的明细本来就都在，只是以前没接出来。
-        let df2 = DateFormatter()
-        df2.dateFormat = "M月d日"
         let soonGrants = grants.sorted { $0.1 < $1.1 }.prefix(6)
         if !soonGrants.isEmpty {
             lines.append("逐笔到期（先花靠前的）：")
             for (svc, when, amount) in soonGrants {
-                let d = Calendar.current.dateComponents([.day], from: now, to: when).day ?? 0
-                let whenText = Calendar.current.isDate(when, inSameDayAs: now) ? "今天" : "\(max(d, 1)) 天后"
-                lines.append("  \(df2.string(from: when)) \(serviceDisplayName(svc, apps: apps)) \(amount) 分 · \(whenText)")
+                let whenText = expiryWhenText(when, now: now)
+                lines.append("  \(expiryDayFormat.string(from: when)) \(serviceDisplayName(svc, apps: apps)) \(amount) 分 · \(whenText)")
             }
         }
     }
 
-    // 第三段：消耗速度。每家用"当天最后一次余额快照"算日均，再看余额够用几天。
-    // Qoder 的快照带 used（已用），其他家只有剩余数——日均分别用 used 增量和剩余减量算。
-    func snapshots(_ svc: String) -> [(date: String, remaining: Double, used: Double?)] {
-        var byDate: [String: (Double, Double?)] = [:]
+    // 第三段：消耗速度。每家用"当天最后一次余额快照"算近 7 天日均，再看余额够用几天。
+    // Qoder 按账号分别列出；非 used 快照的家把区间内 grant+bonus 入账算进来，避免每日签到掩盖真实消耗。
+    var inflowsBySvcDay: [String: [String: Double]] = [:]
+    for line in ledger {
+        guard line.type == "grant" || line.type == "bonus",
+              (line.unit ?? "分") == "分",
+              let svc = line.service else { continue }
+        let day: String
+        if let d = line.date, !d.isEmpty {
+            day = String(d.prefix(10))
+        } else if let c = line.claimed_at, let when = parseStamp(c) {
+            day = dayFormat.string(from: when)
+        } else {
+            continue
+        }
+        let amt = Double(line.amount ?? 0)
+        inflowsBySvcDay[svc, default: [:]][day, default: 0] += amt
+        if svc == "Qoder", let acct = line.account, !acct.isEmpty {
+            inflowsBySvcDay["Qoder|\(acct)", default: [:]][day, default: 0] += amt
+        }
+    }
+
+    func snapshotGroups(_ svc: String) -> [(display: String, inflowKey: String, snaps: [(date: String, remaining: Double, used: Double?)])] {
         let rows = ledger.filter { $0.type == "balance" && $0.service == svc }
+        guard !rows.isEmpty else { return [] }
         // 只跟同口径的快照比：Qoder 2026-11-13 起把套餐算进来（combined=true），别和之前的加油包口径混着算
-        let sameGauge = rows.last?.combined == true
-        // Qoder 有几个账号：余额快照 2026-11-23 起带账号名，只跟同一个账号的历史比，别把别人的余额串过来
-        let sameAccount = (rows.last?.account_name).flatMap { $0.isEmpty ? nil : $0 }
-        for row in rows {
-            if sameGauge, row.combined != true { continue }
-            if let who = sameAccount, row.account_name != who { continue }
+        let sameGauge = rows.contains { $0.combined == true }
+        let filtered = sameGauge ? rows.filter { $0.combined == true } : rows
+        if svc == "Qoder" {
+            // Qoder 按账号分组（优先 account=uid8，其次 account_name），各账号分别列出消耗行
+            var grouped: [String: (uid: String?, name: String?, byDate: [String: (Double, Double?)])] = [:]
+            var order: [String] = []
+            for row in filtered {
+                let uid = (row.account?.isEmpty == false) ? row.account : nil
+                let aname = (row.account_name?.isEmpty == false) ? row.account_name : nil
+                guard uid != nil || aname != nil else { continue }
+                let gKey = uid ?? aname!
+                if grouped[gKey] == nil {
+                    grouped[gKey] = (uid, aname, [:])
+                    order.append(gKey)
+                }
+                if let d = row.date {
+                    if let add = row.add_on, let rem = add.remaining {
+                        grouped[gKey]?.byDate[d] = (Double(rem), add.used.map(Double.init))
+                    } else if let c = row.credits {
+                        grouped[gKey]?.byDate[d] = (c, nil)
+                    }
+                }
+            }
+            if !order.isEmpty {
+                return order.compactMap { gKey -> (String, String, [(String, Double, Double?)])? in
+                    guard let g = grouped[gKey], !g.byDate.isEmpty else { return nil }
+                    let display: String
+                    if let uid = g.uid {
+                        display = serviceDisplayName("Qoder(\(uid))", apps: apps)
+                    } else if let aname = g.name,
+                              let matched = apps.first(where: { appFamily($0.key).0 == "qoder" && $0.name.contains(aname) }) {
+                        display = matched.name
+                    } else {
+                        display = "Qoder（\(g.name ?? gKey)）"
+                    }
+                    let snaps = g.byDate.keys.sorted().map { ($0, g.byDate[$0]!.0, g.byDate[$0]!.1) }
+                    return (display, g.uid.map { "Qoder|\($0)" } ?? "Qoder", snaps)
+                }
+            }
+        }
+        var byDate: [String: (Double, Double?)] = [:]
+        for row in filtered {
             if let d = row.date {
                 if let add = row.add_on, let rem = add.remaining {
                     byDate[d] = (Double(rem), add.used.map(Double.init))   // 后一条覆盖前一条 = 取当天最后一次
@@ -449,46 +541,61 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 }
             }
         }
-        return byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
+        let snaps = byDate.keys.sorted().map { ($0, byDate[$0]!.0, byDate[$0]!.1) }
+        return snaps.isEmpty ? [] : [(serviceDisplayName(svc, apps: apps), svc, snaps)]
     }
+
     var burnLines: [String] = []
     for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis"] {
-        let snaps = snapshots(svc)
-        guard let last = snaps.last else { continue }
-        // Qoder 的余额快照属于「自动领」那个账号；写清楚是谁的，别拿它冒充桌面上正在用的账号
-        let display = serviceDisplayName(svc, apps: apps)
-        var label = "今天"
-        if last.date != today {
-            let parts = last.date.split(separator: "-")
-            if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
-                label = "最近一次（\(m)月\(d)日）"
-            } else {
-                label = "最近一次（\(last.date)）"
-            }
-        }
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
-        var text: String
-        if let used = last.used {
-            // used 是累计用量，不是"今天"的：写清楚，别把累计数当今日消耗
-            text = "\(display) 消耗：累计已用 \(amountWithUnit(used, unit))，剩 \(amountWithUnit(last.remaining, unit))"
-        } else {
-            text = "\(display) 消耗：\(label)剩 \(amountWithUnit(last.remaining, unit))"
-        }
-        if snaps.count >= 2, let first = snaps.first,
-           let a = dayFormat.date(from: first.date), let b = dayFormat.date(from: last.date) {
-            let span = max(1, Calendar.current.dateComponents([.day], from: a, to: b).day ?? 1)
-            let burned: Double
-            if let lastUsed = last.used, let firstUsed = first.used {
-                burned = (lastUsed - firstUsed) / Double(span)
+        for group in snapshotGroups(svc) {
+            let snaps = group.snaps
+            guard let last = snaps.last else { continue }
+            let display = group.display
+            var label = "今天"
+            if last.date != today {
+                let parts = last.date.split(separator: "-")
+                if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
+                    label = "最近一次（\(m)月\(d)日）"
+                } else {
+                    label = "最近一次（\(last.date)）"
+                }
+            }
+            var text: String
+            if let used = last.used {
+                // used 是累计用量，不是"今天"的：写清楚，别把累计数当今日消耗
+                text = "\(display) 消耗：累计已用 \(amountWithUnit(used, unit))，剩 \(amountWithUnit(last.remaining, unit))"
             } else {
-                burned = (first.remaining - last.remaining) / Double(span)   // 只有剩余数：减量=消耗
+                text = "\(display) 消耗：\(label)剩 \(amountWithUnit(last.remaining, unit))"
             }
-            if burned > 0 {
-                text = "\(display) 消耗：近 \(span) 天日均 \(amountWithUnit(burned, unit))，剩 \(amountWithUnit(last.remaining, unit)) 大约够用 \(Int(last.remaining / burned)) 天"
+            if snaps.count >= 2, let b = dayFormat.date(from: last.date) {
+                // 优先取近 7 天窗口内最早一条快照，避免用几十天前的旧习惯稀释近期日均
+                let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: b) ?? b
+                let recent = snaps.filter {
+                    guard let d = dayFormat.date(from: $0.date) else { return false }
+                    return d >= cutoff
+                }
+                let first = recent.count >= 2 ? recent.first! : snaps[snaps.count - 2]
+                if let a = dayFormat.date(from: first.date) {
+                    let span = max(1, Calendar.current.dateComponents([.day], from: a, to: b).day ?? 1)
+                    let burned: Double
+                    if let lastUsed = last.used, let firstUsed = first.used, lastUsed >= firstUsed {
+                        burned = (lastUsed - firstUsed) / Double(span)
+                    } else {
+                        // 只有剩余数：把区间内 (first.date, last.date] 的入账（grant+bonus）加回来算真实消耗
+                        let inflows = (inflowsBySvcDay[group.inflowKey] ?? [:]).reduce(0.0) { acc, kv in
+                            (kv.key > first.date && kv.key <= last.date) ? acc + kv.value : acc
+                        }
+                        burned = (first.remaining + inflows - last.remaining) / Double(span)
+                    }
+                    if burned > 0 {
+                        text = "\(display) 消耗：近 \(span) 天日均 \(amountWithUnit(burned, unit))，剩 \(amountWithUnit(last.remaining, unit)) 大约够用 \(Int(last.remaining / burned)) 天"
+                    }
+                }
             }
+            burnLines.append(text)
         }
-        burnLines.append(text)
     }
     if burnLines.isEmpty { burnLines = ["还没有用量快照"] }
     lines += burnLines
@@ -521,15 +628,17 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         sub = "点一次「立即领一次」"
     }
 
-    // 3 天内到期且还有余额：单独一行，并让图标出现提醒，别让它作废；
+    // 3 天内真正会过期作废且还有余额（排除每日/周期重置项）：单独一行，并让图标出现提醒；
     // 免费模型活动快到期也走同一行，否则要主动开菜单才看得到
-    let expiring = apps.filter { app in
-        guard let days = app.expires_days, days >= 0, (app.remaining ?? 0) > 0 else { return false }
-        return days <= 3
-    }
+    let expiring = apps.filter { isExpiringSoon($0) }
     var soonNames = expiring.map { app -> String in
         let days = app.expires_days ?? 0
-        return days < 1 ? "\(app.name) 今天到期" : "\(app.name) \(Int(days.rounded())) 天后"
+        let when = now.addingTimeInterval(days * 86400)
+        if Calendar.current.isDate(when, inSameDayAs: now) {
+            return "\(app.name) 今天到期"
+        }
+        let calDays = max(1, daysUntil(when, from: now))
+        return "\(app.name) \(calDays) 天后"
     }
     soonNames += freeModels.compactMap { model in
         guard let days = modelDaysLeft(model, now: now), days <= 3 else { return nil }
@@ -786,8 +895,8 @@ func blinkPeriod(for ratio: Double) -> TimeInterval {
 /// 闪烁相位挂全局时钟：行每 15/60 秒被整行重建，实例 timer 会相位归零，
 /// 视觉上就"不动"。以时间戳起点 + 周期取模，任何时刻渲染都能摆到正确相位。
 func blinkPhase(burnAt: Date, ratio: Double, now: Date) -> Bool {
-    let period = blinkPeriod(for: ratio) * 2
-    let elapsed = now.timeIntervalSince(burnAt)
+    let period = blinkPeriod(for: ratio)
+    let elapsed = max(0, now.timeIntervalSince(burnAt))
     return elapsed.truncatingRemainder(dividingBy: period) < period / 2
 }
 
@@ -1200,10 +1309,6 @@ final class AppBarRow: NSView {
                              width: barW - nameW, height: 18)
         addSubview(value)
         blinkViews.append(value)
-        if !dead, isBurning(app), let ratio = app.burn_ratio,
-           let at = app.burn_at, let burnAt = parseStamp(at) {
-            startBlinking(ratio, burnAt: burnAt)
-        }
 
         var detail = ""
         var detailColor = NSColor.secondaryLabelColor
@@ -1308,6 +1413,11 @@ final class AppBarRow: NSView {
                                   segments: fractions)
         addSubview(bar)
         blinkViews.append(bar)
+        // 所有子视图（图标+名称+数值+小字+进度条）都进 blinkViews 后再启动首帧，避免首帧半边亮半边暗
+        if !dead, isBurning(app), let ratio = app.burn_ratio,
+           let at = app.burn_at, let burnAt = parseStamp(at) {
+            startBlinking(ratio, burnAt: burnAt)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -1469,6 +1579,7 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.zhipuai.autoclaw2": ("autoclaw", "/Applications/AutoClaw2.app"),
     "com.huawei.codearts.agent": ("codearts", "/Applications/CodeArts Agent.app"),
     "com.tencent.mac.marvis": ("marvis", "/Applications/Marvis.app"),
+    "com.work.pc.doubao": ("doubao", "/Applications/DoubaoWork.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。
@@ -1495,10 +1606,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastBalance: [String: Date] = [:]
     var lastBalanceAll = Date.distantPast
     var balanceProcess: Process?
-    var menubarBlinkTimer: Timer?   // 前台那家正在消耗时，菜单栏图标同步闪烁
+    var menubarBlinkTimer: Timer?   // 前台或轮播那家正在消耗时，菜单栏图标同步闪烁
     var frontmostBurnAt: String?    // 菜单栏闪烁的相位基准：当前消耗中那家的 burn_at
+    var menubarBlinkRatio: Double?  // 上次给菜单栏定时器设的 ratio：变化时重建定时器以调频
+    var carouselTimer: Timer?       // 仅在开启轮播且有多家同时消耗时启用的 3 秒轮播定时器
     var carouselIndex = 0           // 轮播正在消耗的 Agent：当前显示到第几家
     var carouselLastAt = Date.distantPast
+    var currentCarouselAppKey: String?   // 轮播当前在菜单栏展示的那家 key（供闪烁同步用）
+    var cachedApps: [InvApp] = []        // 最近一次 refresh 拿到的盘查行，供 3 秒轮播定时器复用
     var switchProcess: Process?
     var switching = false
 
@@ -1682,28 +1797,37 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status?.button?.alphaValue = 1
     }
 
-    /// 前台那家正在消耗时，菜单栏图标同步闪烁（相位同样挂全局时钟）：
+    /// 前台或轮播展示的那家正在消耗时，菜单栏图标同步闪烁（相位同样挂全局时钟）：
     /// 不开菜单也能看出"此刻正在扣哪家的额度"。停耗 120 秒后由 refresh 恢复常亮。
     func updateMenubarBlink(apps: [InvApp]) {
-        let burning = activeKey.flatMap { key in
+        let frontBurning = activeKey.flatMap { key in
             statusRows(key: key, apps: apps).first(where: { isBurning($0) })
         }
+        let carouselBurning: InvApp? = (carouselEnabled && frontBurning == nil)
+            ? currentCarouselAppKey.flatMap { k in apps.first(where: { $0.key == k && isBurning($0) }) }
+            : nil
+        let burning = frontBurning ?? carouselBurning
         guard let app = burning, let ratio = app.burn_ratio,
               let at = app.burn_at, let burnAt = parseStamp(at) else {
             menubarBlinkTimer?.invalidate()
             menubarBlinkTimer = nil
             frontmostBurnAt = nil
+            menubarBlinkRatio = nil
             status?.button?.alphaValue = 1
             return
         }
         frontmostBurnAt = at
-        // 相位挂全局时钟；timer 只翻转 alpha，"还在不在消耗"由每次 refresh 重新判定
+        // 相位挂全局时钟；ratio 变化时重建定时器以动态调频
         status?.button?.alphaValue = blinkPhase(burnAt: burnAt, ratio: ratio, now: Date()) ? 1 : 0.35
-        if menubarBlinkTimer == nil {
+        let ratioChanged = menubarBlinkRatio.map { abs($0 - ratio) > 0.01 } ?? true
+        if menubarBlinkTimer == nil || ratioChanged {
+            menubarBlinkTimer?.invalidate()
+            menubarBlinkRatio = ratio
             let timer = Timer(timeInterval: blinkPeriod(for: ratio) / 2, repeats: true) { [weak self] _ in
-                guard let button = self?.status?.button else { return }
-                guard let self, let at = self.frontmostBurnAt, let burnAt = parseStamp(at) else { return }
-                button.alphaValue = blinkPhase(burnAt: burnAt, ratio: ratio, now: Date()) ? 1 : 0.35
+                guard let self, let button = self.status?.button,
+                      let at = self.frontmostBurnAt, let burnAt = parseStamp(at) else { return }
+                let curRatio = self.menubarBlinkRatio ?? ratio
+                button.alphaValue = blinkPhase(burnAt: burnAt, ratio: curRatio, now: Date()) ? 1 : 0.35
             }
             RunLoop.main.add(timer, forMode: .common)
             menubarBlinkTimer = timer
@@ -1712,7 +1836,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     let CAROUSEL_KEY = "menubarCarouselBurning"
     let ICON_ONLY_KEY = "menubarIconOnly"
-    let CAROUSEL_HOLD: TimeInterval = 3   // 每家停留约 3 秒，按 15 秒 tick 推进
+    let CAROUSEL_HOLD: TimeInterval = 3   // 每家停留约 3 秒，由专用轮播定时器驱动
 
     var iconOnlyEnabled: Bool {
         UserDefaults.standard.bool(forKey: ICON_ONLY_KEY)
@@ -1725,7 +1849,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleIconOnly() {
         UserDefaults.standard.set(!iconOnlyEnabled, forKey: ICON_ONLY_KEY)
-        rebuildMenu()
         refresh()
     }
 
@@ -1736,18 +1859,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleHideTiny() {
         let key = "hideOnePercent"
         UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: key), forKey: key)
-        rebuildMenu()
         refresh()
     }
 
-    @objc func toggleCarousel() {        let next = !carouselEnabled
+    @objc func toggleCarousel() {
+        let next = !carouselEnabled
         UserDefaults.standard.set(next, forKey: CAROUSEL_KEY)
         if !next {
             carouselIndex = 0
-            refresh()
+            currentCarouselAppKey = nil
         }
-        rebuildMenu()
         refresh()
+    }
+
+    /// 仅在开启轮播、前台没在消耗、且同时有多家消耗中 Agent 时挂 3 秒定时器；其余时候释放。
+    func updateCarouselTimer(apps: [InvApp], frontBurning: InvApp?) {
+        let burningCount = apps.filter { isBurning($0) }.count
+        guard carouselEnabled, frontBurning == nil, burningCount > 1 else {
+            carouselTimer?.invalidate()
+            carouselTimer = nil
+            return
+        }
+        if carouselTimer == nil {
+            let t = Timer(timeInterval: CAROUSEL_HOLD, repeats: true) { [weak self] _ in
+                guard let self, self.carouselEnabled else { return }
+                if self.rotateBurningAgent(apps: self.cachedApps) {
+                    self.updateMenubarBlink(apps: self.cachedApps)
+                } else {
+                    self.carouselTimer?.invalidate()
+                    self.carouselTimer = nil
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            carouselTimer = t
+        }
     }
 
     /// 轮播正在消耗的 Agent：按消耗速度从快到慢排队，每家停留约 3 秒。
@@ -1757,13 +1902,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sorted { ($0.burn_ratio ?? 0) > ($1.burn_ratio ?? 0) }
         guard !burning.isEmpty else {
             carouselIndex = 0
+            carouselLastAt = .distantPast
+            currentCarouselAppKey = nil
             return false
         }
-        if Date().timeIntervalSince(carouselLastAt) >= CAROUSEL_HOLD {
+        let now = Date()
+        if carouselLastAt == .distantPast {
+            carouselIndex = 0
+            carouselLastAt = now
+        } else if now.timeIntervalSince(carouselLastAt) >= CAROUSEL_HOLD - 0.1 {
             carouselIndex = (carouselIndex + 1) % burning.count
-            carouselLastAt = Date()
+            carouselLastAt = now
         }
         let app = burning[carouselIndex % burning.count]
+        currentCarouselAppKey = app.key
         setMenubarTitle(quotaTitle(rows: [app]) ?? " —")
         setStatusIcon(app.app ?? appIconFallbackPath(app))
         return true
@@ -1851,11 +2003,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 状态项与菜单的一次完整刷新（额度文字一律走系统 button.title，见下方注释）
     func refresh() {
+        let now = Date()
         snapshot = loadStatus()
         let inv = loadInventory()
         let campaigns = inv?.campaigns ?? []
         let ledger = loadLedger()
-        let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: Date())
+        let rawApps = inv?.apps ?? []
+        cachedApps = rawApps
+        let apps = withTodayClaimed(rawApps, ledger: ledger, now: now)
         let freeModels = inv?.free_models ?? []
         let (title, head, sub, details) = compose(snapshot: snapshot, running: running,
                                                   ledger: ledger, campaigns: campaigns,
@@ -1863,38 +2018,38 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         headText = head
         subText = sub
         detailLines = details
-        // 菜单开着时也把新数字推上去：只改现有行/头部的文字和进度条，
+        // 菜单开着时也把新数字推上去：更新前先过 menuRow 保持到期小字不消失，
         // 不增删菜单项（结构变化等下次打开再重排）
         if menuOpen {
             headerRow?.update(head: headText, sub: subText)
             let (act, dead) = splitApps(apps)
-            for a in act { rowViews[a.key]?.update(a) }
-            for a in dead { rowViews["dead:" + a.key]?.update(a) }
+            let expiryByKey = expiriesByKey(upcomingExpiries(ledger, now: now))
+            for a in act { rowViews[a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
+            for a in dead { rowViews["dead:" + a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
         }
-        let freshList = freshCampaigns(campaigns, now: Date())
+        let freshList = freshCampaigns(campaigns, now: now)
         notifyNewCampaigns(freshList)
         notifyLowQuota(apps)
         let hasFresh = !freshList.isEmpty
-        let hasExpiring = apps.contains {
-            guard let days = $0.expires_days, days >= 0 else { return false }
-            return days <= 3 && ($0.remaining ?? 0) > 0
-        } || freeModels.contains {
-            guard let days = modelDaysLeft($0, now: Date()) else { return false }
+        let hasExpiring = apps.contains(where: isExpiringSoon) || freeModels.contains {
+            guard let days = modelDaysLeft($0, now: now) else { return false }
             return days <= 3
         }
-        if menuBarVisible(snapshot: snapshot, now: Date(), hasCampaign: hasFresh,
-                          hasExpiring: hasExpiring) || activeKey != nil {
+        let showForCarousel = carouselEnabled && rawApps.contains { isBurning($0, now: now) }
+        if menuBarVisible(snapshot: snapshot, now: now, hasCampaign: hasFresh,
+                          hasExpiring: hasExpiring) || activeKey != nil || showForCarousel {
             if status == nil { status = buildStatusItem() }
             // 轮播开关打开时，"正在消耗的 Agent"压过前台显示：前台没在消耗才轮播别的家
             let frontBurning = activeKey.flatMap { key in
-                statusRows(key: key, apps: inv?.apps ?? []).first(where: { isBurning($0) })
+                statusRows(key: key, apps: rawApps).first(where: { isBurning($0, now: now) })
             }
-            if carouselEnabled, frontBurning == nil, rotateBurningAgent(apps: inv?.apps ?? []) {
+            if carouselEnabled, frontBurning == nil, rotateBurningAgent(apps: rawApps) {
                 // 轮播显示了正在消耗的那家（rotateBurningAgent 内部推进）
             } else if let key = activeKey {
+                currentCarouselAppKey = nil
                 // 选哪几行、显示什么字，都走 statusRows / quotaTitle 这两个入口
                 // （--dump 也用它们，报出来的就是这里显示的）
-                let rows = statusRows(key: key, apps: inv?.apps ?? [])
+                let rows = statusRows(key: key, apps: rawApps)
                 if rows.isEmpty {
                     setMenubarTitle(" —")
                     setStatusIcon(activePath)
@@ -1902,16 +2057,26 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     setMenubarTitle(quotaTitle(rows: rows) ?? " —")
                     setStatusIcon(activePath ?? rows.first?.app)
                 }
-            } else if allClaimed(snapshot, running: running, now: Date()) {
+            } else if allClaimed(snapshot, running: running, now: now) {
+                currentCarouselAppKey = nil
                 setStatusCup(filled: true, title: "")
             } else {
+                currentCarouselAppKey = nil
                 setStatusCup(filled: false, title: title)
             }
-            if !menuOpen { rebuildMenu() }
-            updateMenubarBlink(apps: inv?.apps ?? [])
+            if !menuOpen { rebuildMenu(inv: inv, ledger: ledger, now: now) }
+            updateCarouselTimer(apps: rawApps, frontBurning: frontBurning)
+            updateMenubarBlink(apps: rawApps)
             refreshBalance()
         } else if let item = status, !menuOpen {
             // 菜单开着时先不摘：正在看的菜单被抽走比多挂 60 秒更难受，关掉后下一拍再摘
+            menubarBlinkTimer?.invalidate()
+            menubarBlinkTimer = nil
+            frontmostBurnAt = nil
+            menubarBlinkRatio = nil
+            carouselTimer?.invalidate()
+            carouselTimer = nil
+            currentCarouselAppKey = nil
             NSStatusBar.system.removeStatusItem(item)
             status = nil
         }
@@ -1920,14 +2085,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 主菜单：结论 →「额度」（分组标题，不可点）→「详情 ▸」→「操作 ▸」→ 关于/退出。
     /// 详情和操作都做成能点开的子菜单：以前它们是灰色分组标题，点下去没反应，看着像坏了。
     /// 就地清空重建（不换 NSMenu 对象）：menuWillOpen 时刷新也不会打断菜单。
-    func rebuildMenu() {
+    func rebuildMenu(inv preloadedInv: Inventory? = nil, ledger preloadedLedger: [LedgerLine]? = nil, now: Date = Date()) {
         guard let status, let menu = status.menu else { return }
         menu.removeAllItems()
         rowViews.removeAll()
         headerRow = nil
-        let inv = loadInventory()
-        let now = Date()
-        let ledger = loadLedger()
+        let inv = preloadedInv ?? loadInventory()
+        let ledger = preloadedLedger ?? loadLedger()
         let apps = withTodayClaimed(inv?.apps ?? [], ledger: ledger, now: now)
         let campaigns = inv?.campaigns ?? []
         let freeModels = inv?.free_models ?? []
@@ -2024,7 +2188,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let todayMenu = NSMenu(title: "今日与统计")
         todayMenu.autoenablesItems = false
         todayMenu.addItem(line(detailLines.first ?? "今天还没有结论"))
-        let claimedTotal = apps.compactMap { $0.claimed }.reduce(0, +)
+        let ledgerClaimed = ledger.reduce(0.0) { sum, line in
+            guard line.type == "grant" || line.type == "bonus",
+                  (line.unit ?? "分") == "分" else { return sum }
+            return sum + Double(line.amount ?? 0)
+        }
+        let claimedTotal = ledgerClaimed > 0 ? ledgerClaimed : apps.compactMap { $0.claimed }.reduce(0, +)
         if claimedTotal > 0 {
             let since = inv?.claimed_since ?? ""
             let suffix = since.isEmpty ? "" : "（自 \(since) 起）"
@@ -2196,8 +2365,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.switching = false
                 self.refresh()
                 let done = NSAlert()
-                done.messageText = term.terminationStatus == 0 ? "导入结果" : "没导入成功"
-                done.informativeText = (text.isEmpty ? why : text) + "\n\n回菜单再看，刚导入的这个账号就能切了。"
+                let ok = term.terminationStatus == 0
+                done.messageText = ok ? "导入结果" : "没导入成功"
+                let body = text.isEmpty ? (why.isEmpty ? "脚本没写内容（退出码 \(term.terminationStatus)）" : why) : text
+                done.informativeText = ok ? (body + "\n\n回菜单再看，刚导入的这个账号就能切了。") : body
                 done.runModal()
             }
         }
@@ -2387,22 +2558,22 @@ if CommandLine.arguments.contains("--dump") {
        let forced = SUPPORTED.values.first(where: { $0.key == CommandLine.arguments[i + 1] })?.key {
         activeKey = forced
     }
-    let hasExpiring = apps.contains {
-        guard let days = $0.expires_days, days >= 0 else { return false }
-        return days <= 3 && ($0.remaining ?? 0) > 0
-    } || freeModels.contains {
+    let hasExpiring = apps.contains(where: isExpiringSoon) || freeModels.contains {
         guard let days = modelDaysLeft($0, now: now) else { return false }
         return days <= 3
     }
+    let carouselOn = UserDefaults.standard.bool(forKey: "menubarCarouselBurning")
+    let showForCarousel = carouselOn && apps.contains { isBurning($0, now: now) }
     var reason = problem ? "今天没领到或有失败"
         : (reveal ? "你刚唤出过，还在 1 小时里"
                   : (fresh.isEmpty
-                     ? (hasExpiring ? "有 3 天内到期的额度或免费活动" : "今天正常，没必要占位")
+                     ? (hasExpiring ? "有 3 天内到期的额度或免费活动"
+                                    : (showForCarousel ? "轮播消耗中的 Agent" : "今天正常，没必要占位"))
                      : "有 \(fresh.count) 条新活动"))
     if let key = activeKey { reason += "；正在用 \(key)，显示它的实时余额" }
     let visible = menuBarVisible(snapshot: snapshot, now: now, hasCampaign: !fresh.isEmpty,
                                  hasExpiring: hasExpiring)
-        || activeKey != nil
+        || activeKey != nil || showForCarousel
     let frontName = front?.localizedName ?? "认不到"
     print("菜单栏：\(visible ? "显示" : "隐藏")（\(reason)｜当前前台：\(frontName)）")
     let defaultTitle = allClaimed(snapshot, running: false, now: now) ? "（不写字，只显示实心满杯）" : title
@@ -2434,6 +2605,9 @@ if CommandLine.arguments.contains("--dump") {
             let current = a.current == true ? "  【当前在用】" : ""
             if let total = a.total, let remaining = a.remaining {
                 print("  \(a.name)  剩 \(fmtAmount(remaining)) / \(fmtAmount(total)) \(a.unit ?? "")"
+                      + "\(state)  [\(a.note ?? "")]\(when)\(earned)\(current)")
+            } else if let remaining = a.remaining {
+                print("  \(a.name)  剩 \(fmtAmount(remaining)) \(a.unit ?? "")"
                       + "\(state)  [\(a.note ?? "")]\(when)\(earned)\(current)")
             } else if let s = a.state_text, !s.isEmpty {
                 print("  \(a.name)  \(s)  [\(a.note ?? "")]\(earned)")

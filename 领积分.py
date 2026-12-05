@@ -11,6 +11,7 @@ CodeBuddy 读 CodeBuddyExtension 的明文登录文件直连签到接口（积�
 凭证只在内存中使用，绝不打印、绝不进 git。
 """
 import base64
+import concurrent.futures
 import fcntl
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -48,6 +50,11 @@ INVENTORY = []             # 积分盘查：每家一条，main 结束时写 积
 QUIET = False              # --balance 单家刷新时不写日志
 LOCK_FILE = BASE_DIR / ".run.lock"
 _lock_handle = None
+_STATE_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
+_MAGPIE_LOCK = threading.Lock()
+_MAGPIE_QUOTAS_CACHE = {"ts": 0.0, "data": None, "err": None}
+LOG_MAX_BYTES = 1_000_000
 
 
 def acquire_run_lock(wait_seconds=0):
@@ -97,25 +104,37 @@ def _days_until(text):
     if not text:
         return None
     s = str(text).strip()
+    local_tz = datetime.now().astimezone().tzinfo
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S",
                 "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=local_tz)
             return (dt - datetime.now(timezone.utc)).total_seconds() / 86400
         except ValueError:
             continue
     return None
 
 
+def _rotate_log_if_needed():
+    """领积分.log 超过阈值（1 MB）时滚存一份 .1，避免无限增长。"""
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            os.replace(LOG_FILE, LOG_FILE.with_name(f"{LOG_FILE.name}.1"))
+    except OSError:
+        pass
+
+
 def log(msg):
     if QUIET:
         return
     line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
-    print(line, flush=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    with _LOG_LOCK:
+        print(line, flush=True)
+        _rotate_log_if_needed()
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
 # 各家掉登录时该打开哪个软件重登（报错只许说人话 + 怎么办，不许把 HTTP 原文塞进菜单）
@@ -158,18 +177,27 @@ def short_state(msg):
     return ""
 
 
-def _write_atomic(path, text):
-    """先写临时文件再替换：定时任务和手动运行可能同时写，别让菜单栏读到半截 JSON。"""
+def _write_atomic(path, text, mode=None):
+    """先写临时文件再替换：定时任务和手动运行可能同时写，别让菜单栏读到半截 JSON。
+    敏感文件传 mode=0o600，建临时文件时就设权限，不留 0644 瞬间窗口。"""
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
+    if mode is not None:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+    else:
+        tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 
-def _write_bytes_atomic(path, data):
+def _write_bytes_atomic(path, data, mode=0o600):
     """二进制版原子写（登录文件是密文，不能按文本写）。"""
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
-    tmp.write_bytes(data)
-    os.chmod(tmp, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
@@ -208,10 +236,7 @@ def inventory_add(key, name, app, unit="", total=None, remaining=None,
         row["usable"] = False
         row["state_text"] = row.get("state_text") or UNUSABLE[key]
     # 记下本轮只读盘查失败的 key，让 main() 末尾有机会重试一次；成功写回时清掉
-    if note.startswith("读不到") or note.startswith("余额读不到"):
-        FAILED_READS.add(key)
-    else:
-        FAILED_READS.discard(key)
+    is_failed = note.startswith("读不到") or note.startswith("余额读不到")
     if uid8:
         row["uid8"] = uid8                 # 菜单栏「切换 Qoder 登录账号」靠它认目标
     if switchable is not None:
@@ -227,11 +252,16 @@ def inventory_add(key, name, app, unit="", total=None, remaining=None,
         row["basis"] = _num_or_none(basis)
     # 同一个 key 只留一行：Trae / MiniMax 领完会重读一次余额，
     # 追加会变成菜单里两行重复（2026-10-29 修）；ZCode 双桶用的是不同 key。
-    for i, old in enumerate(INVENTORY):
-        if old.get("key") == key:
-            INVENTORY[i] = row
-            return
-    INVENTORY.append(row)
+    with _STATE_LOCK:
+        if is_failed:
+            FAILED_READS.add(key)
+        else:
+            FAILED_READS.discard(key)
+        for i, old in enumerate(INVENTORY):
+            if old.get("key") == key:
+                INVENTORY[i] = row
+                return
+        INVENTORY.append(row)
 
 
 def http(url, method="GET", headers=None, body=None, timeout=25):
@@ -605,8 +635,7 @@ def _qoder_refresh_mark(uid):
     st = _qoder_refresh_state()
     st[uid] = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
     try:
-        _write_atomic(QODER_REFRESH_LOG, json.dumps(st, ensure_ascii=False, indent=1))
-        QODER_REFRESH_LOG.chmod(0o600)
+        _write_atomic(QODER_REFRESH_LOG, json.dumps(st, ensure_ascii=False, indent=1), mode=0o600)
     except OSError:
         pass
 
@@ -683,8 +712,7 @@ def maintain_qoder_credentials(min_days=10, desktop_timeout=8):
         changed = True
         _qoder_refresh_mark(uid)
     if changed:
-        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
-        QODER_STORE.chmod(0o600)
+        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1), mode=0o600)
     return notes
 
 
@@ -693,8 +721,7 @@ def import_qoder_desktop():
     c = qoder_desktop_credential()
     rows = [r for r in qoder_accounts_load() if r.get("uid") != c["uid"]]
     rows.append(c)
-    _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
-    QODER_STORE.chmod(0o600)
+    _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1), mode=0o600)
     return c
 
 
@@ -795,6 +822,8 @@ def qoder_direct_claim(token, cid):
         except ValueError:
             raise RuntimeError(f"HTTP {e.code}") from e
         code = e.code
+    except Exception as e:
+        raise RuntimeError(f"网络错误({e})") from e
     if not isinstance(resp, dict):
         raise RuntimeError("领取返回不是 JSON")
     return code, resp
@@ -841,14 +870,26 @@ def collect_qoder_accounts(wake_uid):
             ok = (200 <= code < 300 and resp.get("success") is not False
                   and status not in ("FAILED", "REJECTED"))
             if ok:
-                got += amount or 0
-                LEDGER_LINES.append({"type": "grant", "service": "Qoder",
-                                     "grant_id": d.get("grantId") or f"openapi-{uid[:8]}-{c['campaignId']}",
-                                     "amount": amount,
-                                     "claimed_at": d.get("claimedAt") or f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-                                     "expires_at": d.get("expiresAt") or (d.get("benefit") or {}).get("expiresAt"),
-                                     "account": uid[:8],
-                                     "account_name": a.get("phoneTail") or _qoder_phone_tail(a) or uid[:8]})
+                kind_upper = str(kind or "").upper()
+                claimed_at = d.get("claimedAt") or f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+                acct_name = a.get("phoneTail") or _qoder_phone_tail(a) or uid[:8]
+                if not kind_upper or kind_upper == "CREDITS":
+                    got += amount or 0
+                    LEDGER_LINES.append({"type": "grant", "service": "Qoder",
+                                         "grant_id": d.get("grantId") or f"openapi-{uid[:8]}-{c['campaignId']}",
+                                         "amount": amount,
+                                         "claimed_at": claimed_at,
+                                         "expires_at": d.get("expiresAt") or (d.get("benefit") or {}).get("expiresAt"),
+                                         "account": uid[:8],
+                                         "account_name": acct_name})
+                else:
+                    LEDGER_LINES.append({"type": "bonus", "service": "Qoder",
+                                         "grant_id": f"openapi-bonus-{uid[:8]}-{d.get('grantId') or c['campaignId']}",
+                                         "amount": amount, "unit": "次",
+                                         "claimed_at": claimed_at,
+                                         "account": uid[:8],
+                                         "account_name": acct_name,
+                                         "note": f"{kind} 权益"})
             else:
                 failed.append(f"{kind} 领取被拒（{str(resp.get('msg') or resp)[:80]}）")
         if got:
@@ -870,8 +911,7 @@ def _qoder_phone_tail(acct):
         acct["phoneTail"] = tail
         rows = [dict(r, phoneTail=tail) if r.get("uid") == acct.get("uid") else r
                 for r in qoder_accounts_load()]
-        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1))
-        QODER_STORE.chmod(0o600)
+        _write_atomic(QODER_STORE, json.dumps(rows, ensure_ascii=False, indent=1), mode=0o600)
     return tail
 
 
@@ -1748,15 +1788,18 @@ def collect_minimax():
 
     points = claim.get("points")
     log(f"[MiniMax] 第 {claim.get('day_no')} 天签到成功，+{points} 分")
+    _magpie_cache_clear()
     minimax_inventory(token)   # 领完重读，快照在盘查函数里记新值
     exp = claim.get("expire_at_ms")
+    gid = f"minimax-{claim.get('claim_id')}" if claim.get("claim_id") else f"minimax-{datetime.now():%Y-%m-%d}"
+    grant_row = {
+        "type": "grant", "service": "MiniMax", "amount": points,
+        "grant_id": gid,
+        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+    }
     if exp:
-        LEDGER_LINES.append({
-            "type": "grant", "service": "MiniMax", "amount": points,
-            "grant_id": f"minimax-{claim.get('claim_id')}",
-            "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-            "expires_at": datetime.fromtimestamp(exp / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        })
+        grant_row["expires_at"] = datetime.fromtimestamp(exp / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    LEDGER_LINES.append(grant_row)
     return {"name": "MiniMax", "state": "claimed", "detail": f"签到成功（第 {claim.get('day_no')} 天 +{points} 分）"}
 
 
@@ -1900,8 +1943,7 @@ def _wb_refresh(chain):
                  # 没给 expiresIn 就当不知道到期时间，靠接口 401 触发续期
                  "expiresAt": int(time.time() * 1000) + int(data["expiresIn"]) * 1000 if data.get("expiresIn") else 0,
                  "domain": data.get("domain") or chain.get("domain") or "www.codebuddy.cn"}
-        _write_atomic(WB_STORE, json.dumps(fresh, ensure_ascii=False))
-        WB_STORE.chmod(0o600)
+        _write_atomic(WB_STORE, json.dumps(fresh, ensure_ascii=False), mode=0o600)
         WB_DEAD.unlink(missing_ok=True)   # 续期成功=链是活的，熔断跟着上一次登录作废
         until = (f"{datetime.fromtimestamp(fresh['expiresAt'] / 1000):%m-%d %H:%M}"
                  if fresh["expiresAt"] else "未知")
@@ -1991,14 +2033,18 @@ def inventory_workbuddy():
     active = [p for p in pkgs if pkg_remain(p) > 0]
     expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
     inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
-                  unit="分", total=total or None, remaining=remain or None,
-                  purchased=0, gifted=total or None, used=total - remain if total else None,
+                  unit="分",
+                  total=(total if pkgs else None),
+                  remaining=(remain if pkgs else None),
+                  purchased=0,
+                  gifted=(total if pkgs else None),
+                  used=(total - remain if pkgs and total else None),
                   expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
                   expires_days=(_days_until(expires) if expires else None),
                   note=f"与 WorkBuddy 同一账号同一套 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}" if pkgs
                        else "名下没有积分资源包")
     LEDGER_LINES.append(_balance_line("CodeBuddy", credits=remain))
-    return remain or None
+    return remain if pkgs else None
 
 
 def workbuddy_travel():
@@ -2315,11 +2361,37 @@ def opencode_go_key():
     return None
 
 
-def magpie_quota_windows(provider):
-    """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口）。"""
-    code, _, data = http(f"{MAGPIE_GATEWAY}/v1/magpie/quotas", timeout=20)
-    if code != 200 or not isinstance(data, dict):
-        raise RuntimeError(f"Magpie 额度接口 HTTP {code}")
+def _magpie_cache_clear():
+    with _MAGPIE_LOCK:
+        _MAGPIE_QUOTAS_CACHE["ts"] = 0.0
+        _MAGPIE_QUOTAS_CACHE["data"] = None
+        _MAGPIE_QUOTAS_CACHE["err"] = None
+
+
+def magpie_quota_windows(provider, ttl=5.0):
+    """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口，单轮短缓存合并重复请求）。"""
+    with _MAGPIE_LOCK:
+        now = time.monotonic()
+        if now - _MAGPIE_QUOTAS_CACHE["ts"] < ttl and (
+            _MAGPIE_QUOTAS_CACHE["data"] is not None or _MAGPIE_QUOTAS_CACHE["err"] is not None
+        ):
+            data = _MAGPIE_QUOTAS_CACHE["data"]
+            err = _MAGPIE_QUOTAS_CACHE["err"]
+        else:
+            data, err = None, None
+            try:
+                code, _, resp = http(f"{MAGPIE_GATEWAY}/v1/magpie/quotas", timeout=20)
+                if code != 200 or not isinstance(resp, dict):
+                    err = RuntimeError(f"Magpie 额度接口 HTTP {code}")
+                else:
+                    data = resp
+            except Exception as e:
+                err = e
+            _MAGPIE_QUOTAS_CACHE["ts"] = time.monotonic()
+            _MAGPIE_QUOTAS_CACHE["data"] = data
+            _MAGPIE_QUOTAS_CACHE["err"] = err
+    if err is not None:
+        raise err
     for it in data.get("data") or []:
         if isinstance(it, dict) and it.get("provider") == provider:
             return [w for w in (it.get("windows") or []) if isinstance(w, dict)]
@@ -2376,19 +2448,23 @@ def magpie_recent_models(max_age_hours=12):
             continue
         if (now - seen).total_seconds() > max_age_hours * 3600:
             continue
-        if prov not in latest or at > latest[prov][1]:
-            latest[prov] = (_model_label(prov, model), at)
+        if prov not in latest or seen > latest[prov][2]:
+            latest[prov] = (_model_label(prov, model), at, seen)
     return latest
 
 
 def attach_recent_models(rows):
-    """给盘查行补 model/model_at（只有能可靠对上 provider 的家）。"""
+    """给盘查行补 model/model_at（只有能可靠对上 provider 的家）；多 provider 映射到同一行时取最新的。"""
     recent = magpie_recent_models()
     for row in rows:
+        best = None
         for prov, keys in MAGPIE_PROVIDER_ROWS.items():
             if row.get("key") in keys and prov in recent:
-                row["model"], row["model_at"] = recent[prov]
-                break
+                cand = recent[prov]
+                if best is None or cand[2] > best[2]:
+                    best = cand
+        if best is not None:
+            row["model"], row["model_at"] = best[0], best[1]
 
 
 def inventory_doubao():
@@ -2461,7 +2537,7 @@ def record_doubao_grant(now=None):
                 continue
             if d.get("grant_id") == gid:
                 return False
-    if any(line.get("grant_id") == gid for line in LEDGER_LINES):
+    if any(line.get("grant_id") == gid for line in list(LEDGER_LINES)):
         return False
     amount = 400 if now.isoweekday() == 1 else 200
     LEDGER_LINES.append({
@@ -2485,9 +2561,9 @@ def inventory_opencode():
                            "粘贴订阅页的 Key 后这里就会显示；免费模型额度是另一套，不在这里")
         return
     try:
-        code, data = http(OPENCODE_USAGE_API,
-                          headers={"Authorization": f"Bearer {key}",
-                                   "Accept": "application/json"})
+        code, _, data = http(OPENCODE_USAGE_API,
+                             headers={"Authorization": f"Bearer {key}",
+                                      "Accept": "application/json"})
         if code != 200 or not isinstance(data, dict):
             raise RuntimeError(f"HTTP {code}")
         usage = data.get("usage") or {}
@@ -2749,19 +2825,19 @@ def inventory_autoclaw():
     except Exception:
         pass
     base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None
+    cred_text = ("" if left is None else
+                 (" · 凭据已过期，等 Magpie 刷新" if left <= 0 else f" · 凭据剩 {left:.0f} 小时"))
     if base and base > 0:
         inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
                       unit=unit, total=base, remaining=amount,
                       purchased=0, gifted=base, used=base - amount, basis=base,
                       quota_known=False, expires=expires, expires_days=days,
-                      note=f"Magpie 同一账号 · 本轮峰值 {_token_amount(base)} {unit}"
-                           + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
+                      note=f"Magpie 同一账号 · 本轮峰值 {_token_amount(base)} {unit}{cred_text}")
     else:
         inventory_add("autoclaw", "AutoClaw", "/Applications/AutoClaw2.app",
                       unit=unit, total=None, remaining=amount,
                       quota_known=False, expires=expires, expires_days=days,
-                      note=f"Magpie 同一账号 · 余额 {_token_amount(int(amount)) if amount else 0} {unit}"
-                           + (f" · 凭据剩 {left:.0f} 小时" if left else ""))
+                      note=f"Magpie 同一账号 · 余额 {_token_amount(int(amount)) if amount else 0} {unit}{cred_text}")
     if amount is not None:
         LEDGER_LINES.append(_balance_line("AutoClaw", credits=amount))
 
@@ -2774,7 +2850,7 @@ def collect_autoclaw():
         token = rec["access"]
     except RuntimeError as e:
         return {"name": "AutoClaw", "state": "error", "detail": str(e)}
-    sign_detail, sign_state = "", "already"
+    sign_detail, sign_state, sign_got = "", "already", 0
     try:
         tasks = autoclaw_api(AUTOCLAW_CN_HOST, "/autoclaw-proxy/proxy/autoclaw-task-list", token)
         items = tasks.get("data") or []
@@ -2787,17 +2863,17 @@ def collect_autoclaw():
                              body={"task_id": "daily_signin", "source_id": AUTOCLAW_PRODUCT})
             data = r.get("data") or {}
             if not data.get("success") and not data.get("already_completed"):
-                sign_detail = f"｜签到没成功（{str(r)[:40]}）"
+                sign_detail = f"每日签到没成功（{str(r)[:40]}）"
                 sign_state = "error"
             elif data.get("already_completed"):
                 log("[AutoClaw] 每日签到已签过")
             else:
-                got = data.get("reward_points") or 0
+                sign_got = int(data.get("reward_points") or 0)
                 streak = data.get("continuous_days")
-                log(f"[AutoClaw] 每日签到成功 +{got} 积分" + (f"，连续 {streak} 天" if streak else ""))
+                log(f"[AutoClaw] 每日签到成功 +{sign_got} 积分" + (f"，连续 {streak} 天" if streak else ""))
                 sign_state = "claimed"
                 LEDGER_LINES.append({
-                    "type": "grant", "service": "AutoClaw", "amount": int(got),
+                    "type": "grant", "service": "AutoClaw", "amount": sign_got,
                     "unit": "分", "grant_id": f"autoclaw-{datetime.now():%Y-%m-%d}",
                     "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
                 })
@@ -2812,10 +2888,17 @@ def collect_autoclaw():
         return {"name": "AutoClaw", "state": "error", "detail": str(e)}
     except Exception as e:
         return {"name": "AutoClaw", "state": "error", "detail": human_error(e, "AutoClaw")}
+    if "claimed" in (sign_state, active_state):
+        _magpie_cache_clear()
     inventory_autoclaw()
     states = [sign_state, active_state]
-    state = "claimed" if "claimed" in states else ("error" if "error" in states else "already")
-    sign_text = f"每日签到 +200" if sign_state == "claimed" else "每日签到已签过"
+    state = "error" if "error" in states else ("claimed" if "claimed" in states else "already")
+    if sign_state == "claimed":
+        sign_text = f"每日签到 +{sign_got}"
+    elif sign_state == "error":
+        sign_text = sign_detail or "每日签到失败"
+    else:
+        sign_text = "每日签到已签过"
     return {"name": "AutoClaw", "state": state, "detail": sign_text + active_detail}
 
 
@@ -2850,12 +2933,13 @@ def inventory_codearts():
         except (ValueError, TypeError):
             pass
     remain = (limit - amount) if isinstance(limit, (int, float)) and isinstance(amount, (int, float)) else None
+    cred_text = ("" if left is None else
+                 (" · 凭据已过期，等 Magpie 刷新" if left <= 0 else f" · 凭据剩 {left:.1f} 小时"))
     inventory_add("codearts", "CodeArts", "/Applications/CodeArts Agent.app",
                   unit="分", total=limit, remaining=remain,
                   purchased=0, gifted=limit, used=amount,
                   quota_known=False, expires=expires, expires_days=days,
-                  note=f"Magpie 同一账号 · 已用 {amount or 0} / {limit or '?'} 分"
-                       + (f" · 凭据剩 {left:.1f} 小时" if left is not None else ""))
+                  note=f"Magpie 同一账号 · 已用 {amount or 0} / {limit or '?'} 分{cred_text}")
     if remain is not None:
         LEDGER_LINES.append(_balance_line("CodeArts", credits=remain))
 
@@ -2868,7 +2952,7 @@ def inventory_marvis():
         magpie_auth("marvis")
     except RuntimeError as e:
         inventory_add("marvis", "Marvis", "/Applications/Marvis.app",
-                      quota_known=False, state_text="没登录", note=str(e))
+                      unit="token", quota_known=False, state_text="没登录", note=str(e))
         return
     try:
         win = magpie_quota_window("marvis", "令牌用量")
@@ -2877,7 +2961,7 @@ def inventory_marvis():
         log(f"[Marvis] Magpie 额度读不到：{e}")
     if not win:
         inventory_add("marvis", "Marvis", "/Applications/Marvis.app",
-                      quota_known=False, note="余额读不到（Magpie 没给出令牌用量）",
+                      unit="token", quota_known=False, note="余额读不到（Magpie 没给出令牌用量）",
                       state_text="读不到")
         return
     limit = win.get("limit")
@@ -3051,6 +3135,7 @@ def collect_codearts():
         log("[CodeArts] 今日已签到")
         return {"name": "CodeArts", "state": "already", "detail": "今日已领取"}
     log(f"[CodeArts] 领取成功 {claimed} 项 +{got} 分")
+    _magpie_cache_clear()
     inventory_codearts()
     return {"name": "CodeArts", "state": "claimed", "detail": f"领取成功 +{got} 分"}
 
@@ -3238,8 +3323,10 @@ def zcode_parts():
         # balances 会为空（活动权益还没到生效时间），这时从生效套餐的权益里派生，pending 的记 0
         now_ms = int(time.time() * 1000)
         for p in (data.get("plans") or []):
-            if str(p.get("status") or "").lower() != "active" or data.get("balances"):
+            if data.get("balances"):
                 break
+            if str(p.get("status") or "").lower() != "active":
+                continue
             for e in (p.get("entitlements") or []):
                 grant = _num_or_none(e.get("grant_units")) or 0
                 starts = _zcode_ms(e.get("effective_at") or p.get("starts_at"))
@@ -3411,9 +3498,9 @@ def inventory_deepseek():
     granted = num(info.get("granted_balance"))
     granted_expires = deepseek_granted_expires() if (granted or 0) > 0 else ""
     inventory_add("deepseek", "DeepSeek", "/Applications/DeepSeek Harness.app",
-                  unit=unit, total=total, remaining=total,
+                  unit=unit, total=None, remaining=total,
                   purchased=num(info.get("topped_up_balance")),
-                  gifted=granted, used=0, quota_known=False,
+                  gifted=granted, used=None, quota_known=False,
                   expires=(f"赠送到 {_cn_date(granted_expires)}" if granted_expires
                            else ("赠送余额已用完" if (granted or 0) <= 0 else "接口未提供有效期")),
                   expires_days=_days_until(granted_expires),
@@ -3643,6 +3730,10 @@ def _merge_last_numbers(new, old):
     for field in ("unit", "total", "remaining", "purchased", "gifted", "used",
                   "quota_known", "expires"):
         new[field] = old.get(field)
+    for field in ("basis", "purchased_remaining", "gifted_remaining",
+                  "current", "uid8", "switchable"):
+        if field in old:
+            new[field] = old.get(field)
     # 旧读数不知道自己现在还剩多久：清掉旧的 expires_days，别让过期项继续显示绿色“N 天后”
     new["expires_days"] = None
     new["stale"] = True
@@ -3678,11 +3769,58 @@ def credentials_health():
     return out
 
 
+def compact_ledger():
+    """台账历史日归档压缩：保留所有 grant/bonus 行与今日全部 balance 行；
+    历史日期的 balance 行按 (service, account, date) 只保留当天最后一条。
+    先备份到 领积分台账.jsonl.bak 再原子替换。"""
+    if not LEDGER_FILE.exists():
+        return 0
+    try:
+        raw_lines = LEDGER_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    today = f"{datetime.now():%Y-%m-%d}"
+    parsed = []
+    last_hist = {}
+    for idx, raw in enumerate(raw_lines):
+        if not raw.strip():
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            parsed.append((raw, None))
+            continue
+        hist_key = None
+        if isinstance(d, dict) and d.get("type") == "balance":
+            day = str(d.get("date") or "")
+            if day and day < today:
+                hist_key = (str(d.get("service") or ""), str(d.get("account") or ""), day)
+                last_hist[hist_key] = len(parsed)
+        parsed.append((raw, hist_key))
+    kept = [raw for pos, (raw, hist_key) in enumerate(parsed)
+            if hist_key is None or last_hist.get(hist_key) == pos]
+    saved = len(raw_lines) - len(kept)
+    if saved <= 0:
+        return 0
+    try:
+        bak = LEDGER_FILE.with_name(f"{LEDGER_FILE.name}.bak")
+        _write_atomic(bak, "\n".join(raw_lines) + "\n")
+        _write_atomic(LEDGER_FILE, "\n".join(kept) + "\n")
+        log(f"[台账] 历史余额归档压缩：{len(raw_lines)} → {len(kept)} 行（省 {saved} 行，备份在 {bak.name}）")
+    except OSError as e:
+        log(f"[台账] 归档压缩跳过：{e}")
+        return 0
+    return saved
+
+
 def write_inventory(campaigns=None, free_models=None):
     """积分盘查：能读到的余额 + 本机台账记录到的领取总数 + 最近的活动 + 免费模型活动。"""
     granted = {}
+    granted_by_acct = {}
     expiry = {}
+    expiry_by_acct = {}
     since = None
+    now_utc = datetime.now(timezone.utc)
     if LEDGER_FILE.exists():
         for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
             try:
@@ -3693,8 +3831,12 @@ def write_inventory(campaigns=None, free_models=None):
             # 单位是分的算进累计已领，次数的不混进来；到期看板仍只读有 expires_at 的记录。
             if d.get("type") in ("grant", "bonus") and d.get("service"):
                 svc = d["service"]
+                acct = str(d.get("account") or "")
                 if d.get("type") == "grant" or (d.get("unit") or "分") == "分":
-                    granted[svc] = granted.get(svc, 0) + (d.get("amount") or 0)
+                    amt = d.get("amount") or 0
+                    granted[svc] = granted.get(svc, 0) + amt
+                    if acct:
+                        granted_by_acct[(svc, acct)] = granted_by_acct.get((svc, acct), 0) + amt
                 day = (d.get("date") or d.get("claimed_at") or "")[:10]
                 if day and (since is None or day < since):
                     since = day
@@ -3708,23 +3850,38 @@ def write_inventory(campaigns=None, free_models=None):
                     except ValueError:
                         exp_dt = None
                 # 只算还没过期的：作废的额度不再当成"还在"
-                if exp_dt and exp_dt > datetime.now(timezone.utc):
-                    if svc not in expiry or exp < expiry[svc][0]:
+                if exp_dt and exp_dt > now_utc:
+                    if svc not in expiry or exp_dt < expiry[svc][1]:
                         expiry[svc] = (exp, exp_dt)
+                    if acct:
+                        ak = (svc, acct)
+                        if ak not in expiry_by_acct or exp_dt < expiry_by_acct[ak][1]:
+                            expiry_by_acct[ak] = (exp, exp_dt)
     attach_recent_models(INVENTORY)
     for row in INVENTORY:
-        if row["claimed"] is None:
-            total = granted.get(LEDGER_NAMES.get(row["key"]))
+        key = row.get("key") or ""
+        svc = LEDGER_NAMES.get(key)
+        uid8 = str(row.get("uid8") or "")
+        if not svc and key.startswith("qoder-"):
+            svc = "Qoder"
+            uid8 = uid8 or key.split("-", 1)[1]
+        if row["claimed"] is None and svc:
+            if key.startswith("qoder-") and uid8:
+                total = granted_by_acct.get((svc, uid8))
+            else:
+                total = granted.get(svc)
             row["claimed"] = total if total else None
         # 没有数字的状态行（如 Wake 掉登录时的「Qoder（自动领通道）」）不挂到期日：
         # 那是台账里别的账号的日期，挂上去会让人以为这行也有余额
         status_only = row.get("quota_known") is False and row.get("total") is None and row.get("remaining") is None
         if not row.get("expires") and not status_only:
-            hit = expiry.get(LEDGER_NAMES.get(row["key"]))
+            hit = (expiry_by_acct.get((svc, uid8)) if (key.startswith("qoder-") and uid8)
+                   else expiry.get(svc)) if svc else None
             if hit:
-                row["expires"] = f"最早 {_cn_date(hit[0])} 到期"
-                row["expires_days"] = (hit[1] - datetime.now(timezone.utc)).total_seconds() / 86400
-            elif row["key"] in ("qoder", "minimax"):
+                local_exp = hit[1].astimezone()
+                row["expires"] = f"最早 {_cn_date(f'{local_exp:%Y-%m-%d %H:%M}')} 到期"
+                row["expires_days"] = (hit[1] - now_utc).total_seconds() / 86400
+            elif key in ("qoder", "minimax"):
                 row["expires"] = "暂无未过期的领取记录"
     prev = {}
     if INV_FILE.exists():
@@ -3838,8 +3995,10 @@ def main():
     inventory_zcode()
     zcode_night_card()
     inventory_deepseek()
-    inventory_autoclaw()
-    inventory_codearts()
+    if not any(r.get("key") == "autoclaw" for r in INVENTORY):
+        inventory_autoclaw()
+    if not any(r.get("key") == "codearts" for r in INVENTORY):
+        inventory_codearts()
     inventory_marvis()
     # 纯只读的余额盘查偶发抖动：等一秒重试一次。各 inventory_* 失败时写「读不到」、
     # 成功时按 key 覆盖同一行，所以重跑是安全的；领取链路一律不重试
@@ -3855,6 +4014,7 @@ def main():
     inventory_opencode()
     write_status(items)
     write_inventory(scan_campaigns(), scan_free_models())
+    compact_ledger()
     return 0
 
 
@@ -3876,7 +4036,7 @@ BALANCE_REFRESH = {
 
 def _recent_burn_ratio(new, old, now):
     """近期消耗速度：用相邻两次剩余额度的下降比例，折算成“当前余额每小时消耗多少”。
-    只认 30~120 秒内的真实下降；额度上涨、刷新中断或读数缺失都不算正在消耗。"""
+    兼容前台 15 秒刷新与后台 60 秒轮询（10~120 秒内的真实下降）；额度上涨、刷新中断或读数缺失都不算正在消耗。"""
     if not old:
         return 0.0
     try:
@@ -3888,7 +4048,7 @@ def _recent_burn_ratio(new, old, now):
         elapsed = (now - seen).total_seconds()
     except (TypeError, ValueError):
         return 0.0
-    if prev <= 0 or cur >= prev or not 30 <= elapsed <= 120:
+    if prev <= 0 or cur >= prev or not 10 <= elapsed <= 120:
         return 0.0
     return min(1.0, (prev - cur) / prev / elapsed * 3600)
 
@@ -3897,19 +4057,39 @@ def refresh_balance(keys):
     """刷新指定几家余额，合并进 积分盘查.json，不动其他家的数据。
     一家可能出多行（ZCode 双桶），逐行按 key 合并。
     keys 传一家是 --balance 单家刷新，传全部就是 --balance-all 整轮刷新：
-    一个进程跑完，只占一把锁、只写一次盘查文件。"""
+    多目标时并发拉取、主线程统一合并写入，避免单家超时拖死整轮。"""
     global QUIET
     if not acquire_run_lock():
         return 0
     QUIET = True
     INVENTORY.clear()
     failed = []
-    for key in keys:
-        try:
-            BALANCE_REFRESH[key]()
-        except Exception as e:
-            failed.append(key)
-            log(f"[盘查] {key} 刷新异常：{e}")
+    if len(keys) > 1:
+        def _fetch(k):
+            BALANCE_REFRESH[k]()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(keys))) as pool:
+            futs = {pool.submit(_fetch, k): k for k in keys}
+            for fut, k in futs.items():
+                try:
+                    fut.result()
+                except Exception as e:
+                    failed.append(k)
+                    log(f"[盘查] {k} 刷新异常：{e}")
+        # 并发写完后按 keys 声明顺序重排，保持积分盘查.json 输出稳定
+        def _key_rank(row):
+            rk = row.get("key") or ""
+            for idx, base in enumerate(keys):
+                if rk == base or rk.startswith(base + "-"):
+                    return (idx, rk)
+            return (len(keys), rk)
+        INVENTORY.sort(key=_key_rank)
+    else:
+        for key in keys:
+            try:
+                BALANCE_REFRESH[key]()
+            except Exception as e:
+                failed.append(key)
+                log(f"[盘查] {key} 刷新异常：{e}")
     if not INVENTORY:
         return 1
     data = {}
@@ -3925,13 +4105,30 @@ def refresh_balance(keys):
     old_by_key = {a.get("key"): a for a in apps if in_family(a.get("key") or "")}
     apps = [a for a in apps if not in_family(a.get("key") or "")]
     attach_recent_models(INVENTORY)
-    observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_utc = datetime.now(timezone.utc)
+    observed_at = now_utc.isoformat(timespec="seconds")
     for new in INVENTORY:
         old = old_by_key.get(new["key"])
         new["observed_at"] = observed_at
-        burn = _recent_burn_ratio(new, old, datetime.now(timezone.utc))
+        burn = _recent_burn_ratio(new, old, now_utc)
+        burn_at = observed_at if burn > 0 else None
+        # 前台 15 秒轮询时相邻两拍余额可能尚未再次扣减：若余额没涨且上次下降仍在 120 秒内，
+        # 保留上次消耗速率和时间戳，避免 15 秒刷新反复把正在消耗的闪烁清零。
+        if burn == 0 and old and (old.get("burn_ratio") or 0) > 0 and old.get("burn_at"):
+            try:
+                old_cur = _num_or_none(old.get("remaining"))
+                new_cur = _num_or_none(new.get("remaining"))
+                prev_burn_at = datetime.fromisoformat(str(old["burn_at"]).replace("Z", "+00:00"))
+                if prev_burn_at.tzinfo is None:
+                    prev_burn_at = prev_burn_at.replace(tzinfo=timezone.utc)
+                if (new_cur is not None and old_cur is not None and new_cur <= old_cur
+                        and 0 <= (now_utc - prev_burn_at).total_seconds() <= 120):
+                    burn = float(old["burn_ratio"])
+                    burn_at = old["burn_at"]
+            except (TypeError, ValueError):
+                pass
         new["burn_ratio"] = burn
-        new["burn_at"] = observed_at if burn > 0 else None
+        new["burn_at"] = burn_at
         if old is not None:
             if new.get("claimed") is None:
                 new["claimed"] = old.get("claimed")

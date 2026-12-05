@@ -11,5 +11,5 @@ rc=$?
 if [ $rc -ne 0 ]; then
   echo "导入失败，退出码 ${rc}（上面那行中文就是原因，可以直接转给 AI）"
 fi
-if [ -t 0 ]; then read -r "弄完按回车关闭这个窗口…"; fi
+if [ -t 0 ]; then read -r -p "弄完按回车关闭这个窗口…"; fi
 exit $rc

@@ -9,20 +9,17 @@
 """
 import json
 import os
-import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
 INV_FILE = PROJECT / "积分盘查.json"
 LEDGER_FILE = PROJECT / "领积分台账.jsonl"
 STATUS_FILE = PROJECT / "今日状态.json"
-LOG_FILE = PROJECT / "领积分.log"
 INSTALLED_APP = Path("/Applications/续杯.app")
-INSTALL_PLIST = Path.home() / "Library" / "LaunchAgents" / "com.eric.agent-points.menubar.plist"
 INSTALL_LABEL = "com.eric.agent-points.menubar"
 
 results = []
@@ -111,13 +108,21 @@ def main():
                   f"找到后把 Sources/main.swift 的 SUPPORTED 与 领积分.py 对应 inventory_add 的路径改成新位置，"
                   f"然后 rebuild；确认已卸载则只报告，不要删那一行")
 
-    # ⑤ 今日领取完整性：状态文件是今天的，且每家 state 不是 error
+    # ⑤ 今日领取完整性：状态文件是今天的（10:02 前允许为昨日），且每家 state 不是 error
     if STATUS_FILE.exists():
         try:
             status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
-            today = f"{datetime.now():%Y-%m-%d}"
-            check("今日状态.json 是今天的", status.get("date") == today,
-                  f"文件日期 {status.get('date')}",
+            now_dt = datetime.now()
+            today = f"{now_dt:%Y-%m-%d}"
+            yesterday = f"{now_dt - timedelta(days=1):%Y-%m-%d}"
+            now_hm = f"{now_dt:%H:%M}"
+            status_date = status.get("date")
+            # 定时轮每天 10:01 才跑第一轮（与 main.swift 10 点口径对齐）：
+            # 10:02 前状态仍是昨日的不判 FIX_NEEDED
+            date_ok = (status_date == today) or (now_hm < "10:02" and status_date == yesterday)
+            check("今日状态.json 是今天的" if now_hm >= "10:02" else "今日状态.json 日期正常（10:02 前允许为昨日）",
+                  date_ok,
+                  f"文件日期 {status_date}",
                   fix="rescan|跑一次完整领取 `.venv/bin/python 领积分.py`（各接口幂等，已领过的不会重复）")
             errors = [i for i in status.get("items") or [] if i.get("state") == "error"]
             check("没有 error 状态的家", not errors,
@@ -133,47 +138,52 @@ def main():
         try:
             status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
             today = f"{datetime.now():%Y-%m-%d}"
-            # Qoder 场次每天 10:00（UTC+8）才刷新、定时轮 10:01 跑（领积分.py 同款口径）：
-            # 10:02 前它的 already 是昨天场次，不是漏账，不要求今天的 grant
-            now_hm = f"{datetime.now():%H:%M}"
-            claimed_names = set()
-            for i in status.get("items") or []:
-                if i.get("state") not in ("claimed", "already"):
-                    continue
-                if i.get("name") == "Qoder" and now_hm < "10:02":
-                    continue
-                claimed_names.add(i["name"])
-            ledger_names = {"Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao"}
-            counted = {}
-            for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
-                try:
-                    d = json.loads(raw)
-                except ValueError:
-                    continue
-                if d.get("type") != "grant":
-                    continue
-                # claimed_at 是 UTC（本地 00:01 领的账 = 前一天 16:01Z），换算本地日期再比对；
-                # 少数行只有 date（本地日期），没有 claimed_at 时直接用它
-                ts = str(d.get("claimed_at") or d.get("date") or "")
-                if not ts:
-                    continue
-                if "T" in ts and not ts.endswith("Z"):
-                    ts += "Z"   # 带时间但没时区标记的，按台账写入方口径当 UTC
-                try:
-                    local_day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
-                except ValueError:
-                    local_day = ts[:10]
-                if local_day == today:
-                    counted[d.get("service")] = counted.get(d.get("service"), 0) + 1
-            svc_map = {"Qoder": "Qoder", "Trae": "Trae", "MiniMax": "MiniMax",
-                       "WorkBuddy": "CodeBuddy", "AutoClaw": "AutoClaw",
-                       "CodeArts": "CodeArts", "豆包工作": "Doubao"}
-            missing = [n for n in (claimed_names & set(svc_map))
-                       if svc_map[n] not in counted]
-            check("已领成功的家今天都有台账记录", not missing,
-                  f"缺 {missing}" if missing else "",
-                  fix="backfill|按 领积分.log 当日日志逐笔补记 grant（参照 2026-11-28 10:01 崩溃后补账的做法），"
-                      "grant_id 与代码格式一致；日志里找不到的只报告，不编数")
+            # 状态还是昨天的（例如 10:02 前还没跑今天第一轮）时不要求今天已经有 grant
+            if status.get("date") == today:
+                # Qoder 场次每天 10:00（UTC+8）才刷新、定时轮 10:01 跑（领积分.py 同款口径）：
+                # 10:02 前它的 already 是昨天场次，不是漏账，不要求今天的 grant
+                now_hm = f"{datetime.now():%H:%M}"
+                claimed_names = set()
+                for i in status.get("items") or []:
+                    if i.get("state") not in ("claimed", "already"):
+                        continue
+                    if i.get("name") == "Qoder" and now_hm < "10:02":
+                        continue
+                    claimed_names.add(i["name"])
+                counted = {}
+                for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if d.get("type") != "grant":
+                        continue
+                    # claimed_at 带 Z 或 +08:00 等偏移时按各自时区换算本地日期；
+                    # 只有日期串（无 T）时直接取前 10 位
+                    ts = str(d.get("claimed_at") or d.get("date") or "").strip()
+                    if not ts:
+                        continue
+                    if "T" in ts:
+                        try:
+                            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            local_day = dt.astimezone().strftime("%Y-%m-%d")
+                        except ValueError:
+                            local_day = ts[:10]
+                    else:
+                        local_day = ts[:10]
+                    if local_day == today:
+                        counted[d.get("service")] = counted.get(d.get("service"), 0) + 1
+                svc_map = {"Qoder": "Qoder", "Trae": "Trae", "MiniMax": "MiniMax",
+                           "WorkBuddy": "CodeBuddy", "AutoClaw": "AutoClaw",
+                           "CodeArts": "CodeArts", "豆包工作": "Doubao"}
+                missing = [n for n in (claimed_names & set(svc_map))
+                           if svc_map[n] not in counted]
+                check("已领成功的家今天都有台账记录", not missing,
+                      f"缺 {missing}" if missing else "",
+                      fix="backfill|按 领积分.log 当日日志逐笔补记 grant（参照 2026-11-28 10:01 崩溃后补账的做法），"
+                          "grant_id 与代码格式一致；日志里找不到的只报告，不编数")
         except ValueError:
             pass
 
