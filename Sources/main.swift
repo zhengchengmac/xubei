@@ -1,4 +1,5 @@
 import Cocoa
+import ServiceManagement
 import UserNotifications
 
 // 菜单栏常驻：一眼看到今天积分领没领到、哪笔快过期、按现在的速度还能用几天。
@@ -1589,6 +1590,34 @@ let SUPPORTED: [String: (key: String, path: String)] = [
 /// 自绘没有任何公开 API 能拿到菜单栏真实颜色；**只有 `NSStatusBarButton.title` 是系统按真实底色渲染的**。
 /// 省空间的办法是少显示数字（多行只取最紧张的一个），不是画图。
 
+/// 注册内置定时领积分 LaunchAgent（Contents/Library/LaunchAgents/com.eric.agent-points.plist）。
+/// 合并进 续杯.app 自身后，不再需要独立的 ~/Applications/续杯领积分.app 宿主。
+@discardableResult
+func registerScheduledAgent(force: Bool = false, verbose: Bool = false) -> Bool {
+    let plistName = "com.eric.agent-points.plist"
+    let plistPath = Bundle.main.bundlePath + "/Contents/Library/LaunchAgents/" + plistName
+    guard FileManager.default.fileExists(atPath: plistPath) else {
+        if verbose { print("内置定时任务 plist 不存在：\(plistPath)") }
+        return false
+    }
+    let service = SMAppService.agent(plistName: plistName)
+    if !force && service.status == .enabled {
+        if verbose { print("内置定时任务已注册（status=\(service.status.rawValue)）") }
+        return true
+    }
+    do {
+        if force && service.status == .enabled {
+            try? service.unregister()
+        }
+        try service.register()
+        if verbose { print("已注册内置定时任务 \(plistName)（status=\(service.status.rawValue)）") }
+        return true
+    } catch {
+        if verbose { fputs("注册内置定时任务失败：\(error.localizedDescription)\n", stderr) }
+        return false
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem?
     var menuOpen = false
@@ -1636,6 +1665,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 只要横幅权限；用户没点允许就一条都不发
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        registerScheduledAgent()
         // 深浅色切换不用自己监听：额度是系统 button.title，颜色由系统跟着菜单栏走
         // 刚启动时 frontmostApplication 可能还是自己，多等两次再认
         for delay in [1.5, 5.0] {
@@ -2471,6 +2501,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quit() {
         NSApp.terminate(nil)
     }
+}
+
+if CommandLine.arguments.contains("--register-agent") {
+    exit(registerScheduledAgent(force: true, verbose: true) ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--render-rows") {

@@ -12,9 +12,9 @@ BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 VERSION=${VERSION:-0.1}
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchAgents"
 
-swiftc -O Sources/main.swift -o "$APP/$BIN" -framework Cocoa
+swiftc -O Sources/main.swift -o "$APP/$BIN" -framework Cocoa -framework ServiceManagement
 
 # 图标由母版产出：母版内容哈希变了才重切（按时间戳跳过会静默沿用旧图）
 ICON_SRC="图标资源/icon-1024.png"
@@ -59,7 +59,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # 数据目录指针：App 靠它找到 领积分.py 写的状态文件，不再把绝对路径写死在二进制里
-pwd > "$APP/Contents/Resources/project.path"
+PROJ=$(pwd)
+echo "$PROJ" > "$APP/Contents/Resources/project.path"
+
+# 内置定时领积分 LaunchAgent（SMAppService 托管，不再另建独立的 续杯领积分.app）
+AGENT_PLIST="$APP/Contents/Library/LaunchAgents/com.eric.agent-points.plist"
+if [ -f com.eric.agent-points.plist ]; then
+  sed "s|__PROJECT__|$PROJ|g" com.eric.agent-points.plist > "$AGENT_PLIST"
+  if [ -x "$HOME/bin/续杯领积分" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :ProgramArguments" "$AGENT_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :ProgramArguments array" "$AGENT_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :ProgramArguments:0 string $HOME/bin/续杯领积分" "$AGENT_PLIST"
+  fi
+fi
 
 # 用固定的签名身份，授权才不会每次编译都掉；没有这张证书时退回临时签名
 IDENTITY="Apple Development: zhengcheng_mac@icloud.com (229R44BZP8)"
@@ -70,7 +82,11 @@ else
 fi
 
 if [ -w /Applications ]; then
+  rm -rf "$INSTALLED"
   ditto "$APP" "$INSTALLED" && echo "已同步到 $INSTALLED"
+  # 清掉工作区内的 build/续杯.app，避免聚焦（Spotlight）搜「续杯」出现重复图标
+  rm -rf "$APP"
+  "$INSTALLED/Contents/MacOS/AgentPoints" --register-agent || true
 else
   echo "（/Applications 不可写，只有项目里这一份）"
 fi
@@ -126,4 +142,4 @@ else
   echo "  已直接启动 ${INSTALLED}（本次不走 KeepAlive，从菜单点退出后要等下次登录才回来）"
 fi
 
-echo "已生成 ${APP}（版本 ${VERSION}，build ${BUILD}）"
+echo "已生成 ${INSTALLED}（版本 ${VERSION}，build ${BUILD}）"

@@ -8,7 +8,7 @@
 - 冒烟：`bash tools/冒烟检查.sh`（只查本仓库，不碰 /Applications / launchd）
 - 构建：`./build.sh`（编译 → 签名 → 同步 /Applications → 重载菜单栏常驻）
 - 安装：`./install.sh`（建 venv、写两个 LaunchAgent、打包，需 Eric 单独确认；冒烟不跑它）
-- 看运行态：`build/续杯.app/Contents/MacOS/AgentPoints --dump` / `--dump-menu`（借用生产数据只读）
+- 看运行态：`/Applications/续杯.app/Contents/MacOS/AgentPoints --dump` / `--dump-menu`（借用生产数据只读）
 - 版本：以 `git tag` 为准
 
 <!-- 硬规矩 起（自动生成，别手改这一段） -->
