@@ -17,25 +17,6 @@
 
 - 凭据与运行态产物全在工作目录且已入 `.gitignore`：`.deepseek-key`、`.deepseek-expires`、`.qoder-pat`、`.qoder-accounts.json`、`.qoder-refresh.json`、`.qoder-wake-uid`、`.zcode-key`、`.codebuddy-auth.json`、`领积分台账.jsonl`（含 `.bak`）、`积分盘查.json`、`今日状态.json`、`最新状态.txt`、`活动提醒.json`、`*.log`、`.venv/`、`build/`。
 - 提交前逐项确认上述文件无一进入 staged；严禁 `git add -A`，严禁把 token、cookie、账号余额写入代码、日志或提交。
-
-<!-- 硬规矩 起（自动生成，别手改这一段） -->
-## 硬规矩（跨工具：换一个 AI 接手也一样生效）
-
-- 讲人话；只有业务方向、不可逆操作、个人偏好、费用隐私四类事才问你；需求有歧义也归业务方向。
-- 只改当前工作区；区外只报路径 + 一句话，不动手；跨区查重只读并先说明。
-- 只 `git add` 自己改过的文件，**禁止 `git add -A`**；禁止破坏性 git（`reset --hard`／强推／删分支／`--no-verify`），不改 git config；不提交别人 staged 的改动。
-- 工程规范：中大型改动先开独立分支，双开改同一仓库用 `git worktree` 物理隔离；提交前跑 `gitleaks` 扫密钥，规范 commit 前缀（`feat:`/`fix:`/`refactor:`）；替换正式版前先跑 快照.sh。
-- 钱的写操作（下单、退款、退货、绑卡）永远由你自己点，AI 只提醒、备清单。
-- 当前项目的 App 改完自动打包、重签名、同步 `/Applications`；装前先跑 `快照.sh <应用名>`；只碰本项目自己的 app，绕 Gatekeeper 仍单独问。
-- 不引入要注册、要 API key、要付费的服务；能不申请系统权限就不申请（优先用 App 自己画的横幅）。
-- 一个需求只留一套机制；你否掉的实现要整块删干净，不许留"以后可能用得上"。
-- 防撞隔离：多会话改同一仓库用 `git worktree` 隔离，单目录只改本次任务相关文件，**绝不覆盖别的会话正在写的文件**。
-- 改完自证：有 `justfile` 跑 `just check`（含正式单测与 `shellcheck`/`ruff`），老项目跑项目验证命令；踩坑原因直接写代码旁 `# 为什么：` 注释，带日期的历史条目不许顺手改。
-- 界面必须系统原生：灰色不透明，禁磨砂／毛玻璃／vibrancy；同类选项分组、一个功能一个入口；交付前逐项过外观清单。
-- 打包是硬闸门：语法／类型／构建／冒烟／文档一致性全跑，修完本次改动影响面的 bug；全做好再打包，不许先打包再修。
-- 工具路径：快照.sh／回滚.sh／新项目.py 在 `/Users/eric/软件开发/开发环境/AI工具箱/`；标准工程工具 `gitleaks`／`shellcheck`／`just`／`ruff`／`uv`／`xcodegen` 在 `/opt/homebrew/bin/`。
-<!-- 硬规矩 止 -->
-
 ## 核心红线与全局暗坑
 
 - **冒烟/测试隔离**：不许跑 `install.sh`、不许碰生产 `/Applications/续杯.app`、不许启停生产 launchd。
