@@ -311,6 +311,18 @@ else
   bad "MiniMax 未按 Magpie 口径同步，或缺小数精度"
 fi
 
+# ㉖ AutoClaw 2.6 连签卡片：纯接口领取（不打开桌面端）；卡片钱按 biz_date 统一记账，
+#    活跃奖励链只认 user_active 流水，两套不重复入账（2026-12-08 实测卡片 300 也进活动流水）
+if grep -Fq "def _collect_autoclaw_checkin" 领积分.py && \
+   grep -Fq 'X-Channel": "official"' 领积分.py && \
+   grep -Fq "client_request_id" 领积分.py && \
+   grep -Fq 'f"autoclaw-card-{biz_date}"' 领积分.py && \
+   grep -Fq '"user_active" in' 领积分.py; then
+  ok "AutoClaw 连签卡片纯接口领取；卡片钱按日期记账，活跃奖励链不重复入账"
+else
+  bad "AutoClaw 连签卡片缺失，或与活跃奖励链重复记账"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
