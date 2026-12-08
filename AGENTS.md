@@ -5,7 +5,7 @@
 ## 常用命令
 
 - **统一门禁（改完必跑）**：`/opt/homebrew/bin/just check`（跑 `shellcheck` + `ruff` 致命错检查 + `tools/冒烟检查.sh` + `gitleaks`，全程只读）
-- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库 35 项语法与回归闸门，不 build、不联网、不碰运行态）
+- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库 36 项语法与回归闸门，不 build、不联网、不碰运行态）
 - **健康守卫**：`/opt/homebrew/bin/python3 tools/守卫.py`（巡检常驻进程、数据新鲜度、台账与安装版本）
 - **构建与部署**：平时跑构建目录测试版；验收通过、准备发正式版时再跑 `./build.sh`（编译 → 切 icns → 写 Info.plist → 固定证书签名 → 同步 `/Applications/续杯.app` 并清理 `build/续杯.app` → 注册定时任务 `com.eric.agent-points` → 重载菜单栏常驻 `com.eric.agent-points.menubar`）。正式版回退用 git tag / GitHub Releases / Time Machine。
 - **首次安装**：`./install.sh`（建 `.venv`、装依赖、写 LaunchAgent、打包；需 Eric 单独确认，冒烟/测试禁止执行）

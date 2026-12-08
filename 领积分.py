@@ -2099,6 +2099,31 @@ def workbuddy_travel():
         return f"旅行失败（{e}）"
 
 
+def _workbuddy_today_checkin_package():
+    """今天新建的签到包（面值 + 周期结束时间）。签到包是当天创建、面值较大（100）的那个；
+    零头包只有 7/10 分。取当天面值 ≥50 的最大者，找不到返回 (0, "")——不编数。"""
+    try:
+        pkgs = workbuddy_packages()
+    except RuntimeError:
+        return 0, ""
+    today = datetime.now().date()
+    best_size, best_end = 0, ""
+    for p in pkgs:
+        try:
+            created = datetime.fromtimestamp((p.get("CreateTime") or 0) / 1000)
+        except (ValueError, OSError, OverflowError):
+            continue
+        if created.date() != today:
+            continue
+        try:
+            size = int(p.get("CapacitySizePrecise") or p.get("CapacitySize") or 0)
+        except (TypeError, ValueError):
+            continue
+        if size >= 50 and size > best_size:
+            best_size, best_end = size, str(p.get("CycleEndTime") or "")
+    return best_size, best_end
+
+
 def collect_workbuddy():
     """CodeBuddy/WorkBuddy 每日签到，返回 {name, state, detail}。重复调用回 400/10001，不重复发放。"""
     try:
@@ -2134,6 +2159,21 @@ def collect_workbuddy():
                 "detail": f"签到成功（+{credit} 分{suffix}）｜{travel}"}
     if resp.get("code") == 10001:
         log("[CodeBuddy] 今日已签到")
+        # 为什么补记：签到是幂等的，别的途径（另一台机器/客户端、或当天早些时候）签过了，
+        # 这里只回「今天已签到」不给金额。不补记的话今日实领会一直显示 0。
+        # 金额不硬编：从名下资源包里找今天新建的那个签到包（周期约 30 天、当天建），
+        # 拿它的面值；找不到就只报已签、不记数（宁可不显示，也不编一个数）。
+        amount, expires = _workbuddy_today_checkin_package()
+        if amount > 0:
+            gid = f"workbuddy-checkin-{datetime.now():%Y-%m-%d}"
+            if not any(l.get("grant_id") == gid for l in LEDGER_LINES):
+                grant = {"type": "grant", "service": "CodeBuddy", "amount": amount,
+                         "grant_id": gid,
+                         "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                         "note": "WorkBuddy 今日已签（别处签过），按当天新建的签到包补记"}
+                if expires:
+                    grant["expires_at"] = expires
+                LEDGER_LINES.append(grant)
         return {"name": "WorkBuddy", "state": "already", "detail": f"今日已签到｜{travel}"}
     return {"name": "WorkBuddy", "state": "error",
             "detail": f"签到失败（{str(resp.get('msg') or resp)[:80]}）"}

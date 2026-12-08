@@ -342,6 +342,17 @@ else
   bad "商汤小浣熊签到缺失，或没走「先读账单、未入账才触发」"
 fi
 
+# ㉘ WorkBuddy「今天已签到」（别处签过）也要补记当日台账：金额取当天新建的签到包面值，
+#    找不到就只报已签不记数——不许硬编 100 冒充
+if grep -Fq "def _workbuddy_today_checkin_package" 领积分.py && \
+   grep -Fq 'if size >= 50 and size > best_size:' 领积分.py && \
+   grep -Fq '_workbuddy_today_checkin_package()' 领积分.py && \
+   grep -Fq '按当天新建的签到包补记' 领积分.py; then
+  ok "WorkBuddy 已签补记（按当天签到包面值，找不到不编数）"
+else
+  bad "WorkBuddy 已签补记缺失——今日实领会一直是 0"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
