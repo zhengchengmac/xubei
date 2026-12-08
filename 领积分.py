@@ -2412,8 +2412,8 @@ def _magpie_cache_clear():
 
 
 # 为什么：--balance-all 并发刷新多家时都会读同一份本机 /v1/magpie/quotas，进程内 5 秒短缓存可合并重复请求，且签到后用 _magpie_cache_clear() 主动失效
-def magpie_quota_windows(provider, ttl=5.0):
-    """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口，单轮短缓存合并重复请求）。"""
+def _magpie_quotas_data(ttl=5.0):
+    """整份 /v1/magpie/quotas（单轮短缓存）。"""
     with _MAGPIE_LOCK:
         now = time.monotonic()
         if now - _MAGPIE_QUOTAS_CACHE["ts"] < ttl and (
@@ -2436,10 +2436,23 @@ def magpie_quota_windows(provider, ttl=5.0):
             _MAGPIE_QUOTAS_CACHE["err"] = err
     if err is not None:
         raise err
-    for it in data.get("data") or []:
+    return data
+
+
+def magpie_provider(provider, ttl=5.0):
+    """某家在本机 Magpie 里的完整记录（含余额字符串、错误信息、别名）。没有返回 None。"""
+    for it in _magpie_quotas_data(ttl).get("data") or []:
         if isinstance(it, dict) and it.get("provider") == provider:
-            return [w for w in (it.get("windows") or []) if isinstance(w, dict)]
-    return []
+            return it
+    return None
+
+
+def magpie_quota_windows(provider, ttl=5.0):
+    """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口，单轮短缓存合并重复请求）。"""
+    rec = magpie_provider(provider, ttl)
+    if rec is None:
+        return []
+    return [w for w in (rec.get("windows") or []) if isinstance(w, dict)]
 
 
 def magpie_quota_window(provider, window_name):
@@ -3199,6 +3212,57 @@ def inventory_stepcode():
         inventory_add("stepcode", "StepCode", "/Applications/StepCode.app",
                       quota_known=False, state_text="读不到",
                       note="StepCode 额度读不到：打开一次 StepCode 让会话刷新")
+
+
+# ---------------------------------------------------------------- 魔搭社区（ModelScope 魔粒，只读）
+def inventory_msmoli():
+    """魔搭社区魔粒：只读 Magpie 的额度卡片。
+    为什么续杯不代签：魔搭没有签到 API，Magpie 插件是靠每天调一次 login/info 冒充网页登录
+    的副作用来领，插件 README 自己写明这违反魔搭用户协议、平台有权冻结权益或拉黑实名账号。
+    所以代签开关留在 Magpie（Settings → Usage → Plugins → msmoli），续杯只如实显示余额与今日领取。"""
+    try:
+        rec = magpie_provider("msmoli")
+    except Exception as e:
+        inventory_add("msmoli", "魔搭社区", "",
+                      quota_known=False, note=f"读不到（Magpie 没在运行：{e}）"[:120],
+                      state_text="Magpie 没开")
+        return
+    if not rec:
+        inventory_add("msmoli", "魔搭社区", "",
+                      quota_known=False, note="读不到（Magpie 里还没登录魔搭社区）",
+                      state_text="没登录")
+        return
+    w = next((x for x in (rec.get("windows") or [])
+              if isinstance(x, dict) and x.get("name") == "魔粒"), None) or {}
+    bal_text = str(rec.get("balance") or "")
+    m = re.search(r"([\d.]+)", bal_text)
+    balance = float(m.group(1)) if m else None
+    # 窗口里没有 amount 字段，今日用/领的数字在 display 文本里（「今日用 0 / 领 250 · 余额 600」）
+    dm = re.search(r"今日用\s*([\d.]+)\s*/\s*领\s*([\d.]+)", str(w.get("display") or ""))
+    used = float(dm.group(1)) if dm else None
+    earned = float(dm.group(2)) if dm else None
+    expires, days = "", None
+    if w.get("resetsAt"):
+        try:
+            when = datetime.fromisoformat(str(w["resetsAt"]).replace("Z", "+00:00")).astimezone()
+            expires = f"{_cn_date(f'{when:%Y-%m-%d %H:%M}')} 重置（每日签到）"
+            days = (when - datetime.now(timezone.utc)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            pass
+    bits = []
+    if used is not None and earned is not None:
+        bits.append(f"今日用 {used:g} / 领 {earned:g}")
+    bits.append("每日签到由 Magpie 领（续杯不代签）")
+    if balance is not None:
+        inventory_add("msmoli", "魔搭社区", "",
+                      unit="魔粒", remaining=balance, quota_known=False,
+                      expires=expires, expires_days=days,
+                      note=" · ".join(bits))
+        LEDGER_LINES.append(_balance_line("ModelScope", credits=balance))
+    else:
+        inventory_add("msmoli", "魔搭社区", "",
+                      quota_known=False, state_text="读不到",
+                      note="Magpie 没给出魔粒余额 · " + " · ".join(bits))
 
 
 def inventory_opencode():
@@ -4810,6 +4874,7 @@ def main():
     inventory_marvis()
     inventory_raccoon()
     inventory_stepcode()
+    inventory_msmoli()
     # 纯只读的余额盘查偶发抖动：等一秒重试一次。各 inventory_* 失败时写「读不到」、
     # 成功时按 key 覆盖同一行，所以重跑是安全的；领取链路一律不重试
     # （MiniMax 的 refresh token 一次性，重复消费会把账号踢下线）。
@@ -4843,6 +4908,7 @@ BALANCE_REFRESH = {
     "marvis": inventory_marvis,
     "raccoon": inventory_raccoon,
     "stepcode": inventory_stepcode,
+    "msmoli": inventory_msmoli,
 }
 
 
@@ -5006,7 +5072,7 @@ if __name__ == "__main__":
         i = sys.argv.index("--balance")
         key = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         if key not in BALANCE_REFRESH:
-            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek|autoclaw|codearts|raccoon|stepcode", file=sys.stderr)
+            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek|autoclaw|codearts|raccoon|stepcode|msmoli", file=sys.stderr)
             sys.exit(2)
         sys.exit(refresh_balance([key]))
     sys.exit(main())

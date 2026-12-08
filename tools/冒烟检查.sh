@@ -367,6 +367,17 @@ else
   bad "StepCode 采集缺失，或没走「先查 GetCreditCampaigns、领后账单核对」"
 fi
 
+# ㉚ 魔搭社区只读：魔搭没有签到 API，代签靠冒充网页登录、违反用户协议（插件 README 明写），
+#    所以续杯绝不代签——只读 Magpie 的魔粒卡片；代码里不许出现 login/info 的真实调用
+if grep -Fq "def inventory_msmoli" 领积分.py && \
+   grep -Fq 'inventory_msmoli()' 领积分.py && \
+   ! grep -Fq '"/api/v1/users/login/info"' 领积分.py && \
+   grep -Fq '"msmoli": inventory_msmoli' 领积分.py; then
+  ok "魔搭社区只读（不代签），代签开关留在 Magpie"
+else
+  bad "魔搭社区出现了代签调用，或只读盘查缺失——代签违反魔搭用户协议"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

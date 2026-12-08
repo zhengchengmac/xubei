@@ -556,7 +556,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
 
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode", "ModelScope"] {
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
         for group in snapshotGroups(svc) {
@@ -738,7 +738,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "msmoli", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -766,6 +766,7 @@ func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
     case "CodeBuddy": return "WorkBuddy"
     case "Doubao": return "豆包工作"
     case "Raccoon": return "商汤小浣熊"
+    case "ModelScope": return "魔搭社区"
     default: return svc    }
 }
 
