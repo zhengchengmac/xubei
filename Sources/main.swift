@@ -243,7 +243,8 @@ func isExpiringSoon(_ app: InvApp) -> Bool {
 
 /// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
 /// 现在写 expires_at 的家有 Qoder / MiniMax / CodeBuddy(WorkBuddy)，别家如实不带分数。
-let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy"]
+let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy",
+                                           "ModelScope": "msmoli"]
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
     // 只收「分」：到期看板的小字写的是「N 分到期」，StepCode 的 credits 混进来会读成 2 亿「分」
@@ -790,8 +791,8 @@ func amountWithUnit(_ n: Double, _ unit: String) -> String {
 
 /// 每家今天实际领到的积分：只认台账里单位是分的 grant / bonus，按本机日期归天。
 /// Qoder 导入账号各看各的；今天没领或没有领取通道的家明确显示 0，不拿累计数冒充。
-/// 今日实领的单位：StepCode 领的是活动额度 credits，其余家都是「分」。
-let CLAIMED_UNIT: [String: String] = ["stepcode": "credits"]
+/// 今日实领的单位：StepCode 领的是活动额度 credits、魔搭是魔粒，其余家都是「分」。
+let CLAIMED_UNIT: [String: String] = ["stepcode": "credits", "msmoli": "魔粒"]
 
 func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [InvApp] {
     let today = dayFormat.string(from: now)
@@ -800,8 +801,8 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     for line in ledger {
         guard line.type == "grant" || line.type == "bonus", let service = line.service else { continue }
         let unit = line.unit ?? "分"
-        // StepCode 的活动额度按 credits 记，其余家领到的都是「分」
-        guard unit == "分" || unit == "credits" else { continue }
+        // StepCode 的活动额度按 credits 记、魔搭按魔粒记，其余家领到的都是「分」
+        guard unit == "分" || unit == "credits" || unit == "魔粒" else { continue }
         let day: String
         if let date = line.date, !date.isEmpty {
             day = String(date.prefix(10))
@@ -820,7 +821,8 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                         "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
-                        "marvis": "Marvis", "raccoon": "Raccoon", "stepcode": "StepCode"]
+                        "marvis": "Marvis", "raccoon": "Raccoon", "stepcode": "StepCode",
+                        "msmoli": "ModelScope"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0

@@ -3252,6 +3252,20 @@ def inventory_msmoli():
     bits = []
     if used is not None and earned is not None:
         bits.append(f"今日用 {used:g} / 领 {earned:g}")
+    # 签到由 Magpie 领，但到账的魔粒记进台账，菜单「今日实领」才不是空话；按日防重
+    if earned and earned > 0:
+        gid = f"msmoli-{datetime.now():%Y-%m-%d}"
+        if not any(l.get("grant_id") == gid for l in LEDGER_LINES) and not (
+                LEDGER_FILE.exists() and any(
+                    json.loads(raw).get("grant_id") == gid
+                    for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines()
+                    if raw.strip().startswith("{"))):
+            LEDGER_LINES.append({
+                "type": "grant", "service": "ModelScope", "amount": earned, "unit": "魔粒",
+                "grant_id": gid,
+                "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                "note": "魔搭每日签到（Magpie 领取，续杯只记账）",
+            })
     bits.append("每日签到由 Magpie 领（续杯不代签）")
     if balance is not None:
         inventory_add("msmoli", "魔搭社区", "",
