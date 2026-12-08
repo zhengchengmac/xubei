@@ -549,7 +549,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
 
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon"] {
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
         for group in snapshotGroups(svc) {
@@ -732,7 +732,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -759,6 +759,7 @@ func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
     switch svc {
     case "CodeBuddy": return "WorkBuddy"
     case "Doubao": return "豆包工作"
+    case "Raccoon": return "商汤小浣熊"
     default: return svc
     }
 }
@@ -808,7 +809,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                         "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
-                        "marvis": "Marvis"]
+                        "marvis": "Marvis", "raccoon": "Raccoon"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0
@@ -1585,6 +1586,7 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.huawei.codearts.agent": ("codearts", "/Applications/CodeArts Agent.app"),
     "com.tencent.mac.marvis": ("marvis", "/Applications/Marvis.app"),
     "com.work.pc.doubao": ("doubao", "/Applications/DoubaoWork.app"),
+    "com.sensetime.desktop.raccoon": ("raccoon", "/Applications/商汤小浣熊.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。

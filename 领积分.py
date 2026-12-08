@@ -2728,6 +2728,163 @@ def record_doubao_grant(now=None, amount=None):
     return True
 
 
+# ---------------------------------------------------------------- 商汤小浣熊（setting_info 签到 + 账单核对）
+# 为什么这样签：官方客户端打开时调 GET /api/web/office/v3/setting_info，服务端借此发当天
+# 每日积分（+300/天，每笔 7 天有效）。这里照它的调用直连接口，再用收入账单里当天的
+# daily_grant 核对到没到账——插件作者实测 setting_info 返回不代表发了（plugins #1809），
+# 唯一可靠的判据是账单。先读账单、没有才调 setting_info；接口幂等，失败下一轮自动再试。
+RACCOON_BASE = "https://xiaohuanxiong.com"
+RACCOON_CLIENT_HEADERS = {"X-Client-Platform": "desktop-mac", "X-Client-Version": "v1.0.0",
+                          "X-Raccoon-Language": "zh"}
+
+
+def _raccoon_token():
+    try:
+        rec = json.loads(MAGPIE_AUTH.read_text(encoding="utf-8")).get("raccoon") or {}
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Magpie 登录记录读不了（{e}）")
+    token = rec.get("access") if isinstance(rec, dict) else ""
+    if not token:
+        raise RuntimeError("Magpie 里没有商汤小浣熊的登录，先在 Magpie 里登录一次")
+    return str(token)
+
+
+def _raccoon_get(path, token):
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}",
+               **RACCOON_CLIENT_HEADERS}
+    try:
+        code, _, data = http(RACCOON_BASE + path, headers=headers, timeout=20)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("小浣熊登录已过期，等 Magpie 刷新（或重新登录一次）") from e
+        raise RuntimeError(f"小浣熊接口返回 HTTP {e.code}") from e
+    if not isinstance(data, dict):
+        raise RuntimeError("小浣熊接口返回不是 JSON")
+    if data.get("code") not in (0, None):
+        raise RuntimeError(f"小浣熊接口回 code={data.get('code')}（{data.get('message') or data.get('msg') or ''}）")
+    return data.get("data") if isinstance(data.get("data"), dict) else data
+
+
+def _raccoon_income_bills(token):
+    """收入账单：客户端读的 /points/v2/bills（v1 对 oauth 登录一律 403），翻页取全。"""
+    items, cursor, seen = [], "", set()
+    for _ in range(5):
+        q = "?type=income&paging.limit=100" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+        d = _raccoon_get("/api/web/points/v2/bills" + q, token)
+        page = d.get("items")
+        if not isinstance(page, list):
+            raise RuntimeError("小浣熊积分账单没有 items")
+        items.extend(x for x in page if isinstance(x, dict))
+        cursor = str(d.get("next_cursor") or "")
+        if not cursor or cursor in seen:
+            break
+        seen.add(cursor)
+    return items
+
+
+def _raccoon_today_grant(bills):
+    """今天（北京日）签到类入账合计：daily_grant / reward_grant（或空 biz_type）的正积分。"""
+    today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
+    total = 0
+    for it in bills:
+        if not str(it.get("created_at") or "").startswith(today):
+            continue
+        if str(it.get("biz_type") or "") not in ("", "daily_grant", "reward_grant"):
+            continue
+        pts = int(it.get("points") or 0)
+        if pts > 0:
+            total += pts
+    return total
+
+
+def record_raccoon_grant(amount):
+    """记今天小浣熊签到到账。grant_id 带日期，同一天只记一条；金额以账单为准。"""
+    day = f"{datetime.now():%Y-%m-%d}"
+    gid = f"raccoon-{day}"
+    if amount <= 0:
+        return
+    if LEDGER_FILE.exists():
+        for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                if json.loads(raw).get("grant_id") == gid:
+                    return
+            except ValueError:
+                continue
+    if any(line.get("grant_id") == gid for line in LEDGER_LINES):
+        return
+    LEDGER_LINES.append({
+        "type": "grant", "service": "Raccoon", "amount": amount, "unit": "分",
+        "grant_id": gid,
+        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+        "note": "商汤小浣熊每日签到（setting_info 触发，收入账单核对）",
+    })
+    log(f"[Raccoon] 签到入账 +{amount}")
+
+
+def collect_raccoon():
+    """商汤小浣熊每日签到（+300/天）。先读账单：今天已有 daily_grant 就只记账；
+    没有才调一次 setting_info（官方客户端打开同款调用）触发发放，再读账单核对。"""
+    try:
+        token = _raccoon_token()
+        before = _raccoon_today_grant(_raccoon_income_bills(token))
+        if before > 0:
+            record_raccoon_grant(before)
+            return {"name": "商汤小浣熊", "state": "already", "detail": f"今日已签到（+{before}）"}
+        _raccoon_get("/api/web/office/v3/setting_info", token)
+        after = _raccoon_today_grant(_raccoon_income_bills(token))
+        if after > 0:
+            record_raccoon_grant(after)
+            return {"name": "商汤小浣熊", "state": "claimed", "detail": f"签到 +{after}"}
+        return {"name": "商汤小浣熊", "state": "none", "detail": "今日每日积分未入账（下一轮再查）"}
+    except RuntimeError as e:
+        return {"name": "商汤小浣熊", "state": "error", "detail": str(e)}
+
+
+def inventory_raccoon():
+    """盘查行：额度取 Magpie 报的同一份（Credits 窗口是主口径，Daily pool 只是明细）。
+    窗口口径与 Magpie 插件卡片一致：amount=已用、limit=总量。"""
+    try:
+        windows = magpie_quota_windows("raccoon")
+    except Exception as e:
+        inventory_add("raccoon", "商汤小浣熊", "/Applications/商汤小浣熊.app",
+                      quota_known=False, note=f"读不到（Magpie 没在运行：{e}）"[:120],
+                      state_text="Magpie 没开")
+        return
+    if not windows:
+        inventory_add("raccoon", "商汤小浣熊", "/Applications/商汤小浣熊.app",
+                      quota_known=False, note="读不到（Magpie 里还没登录商汤小浣熊）",
+                      state_text="没登录")
+        return
+    credits = next((w for w in windows if w.get("name") == "Credits"), None)
+    daily = next((w for w in windows if w.get("name") == "Daily pool"), None)
+    if credits is None:
+        inventory_add("raccoon", "商汤小浣熊", "/Applications/商汤小浣熊.app",
+                      quota_known=False, note="Magpie 没给出 Credits 余额", state_text="读不到")
+        return
+    amount, limit = credits.get("amount"), credits.get("limit")
+    remain = (limit - amount) if isinstance(limit, (int, float)) and isinstance(amount, (int, float)) else None
+    expires, days = "接口未提供有效期", None
+    if credits.get("runsOutAt"):
+        try:
+            when = datetime.fromisoformat(str(credits["runsOutAt"]).replace("Z", "+00:00")).astimezone()
+            expires = f"最早 {_cn_date(f'{when:%Y-%m-%d %H:%M}')} 到期"
+            days = (when - datetime.now(timezone.utc)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            pass
+    pool = ""
+    if daily is not None:
+        da, dl = daily.get("amount"), daily.get("limit")
+        if isinstance(da, (int, float)) and isinstance(dl, (int, float)):
+            pool = f" · 每日池 {da:g}/{dl:g}"
+    inventory_add("raccoon", "商汤小浣熊", "/Applications/商汤小浣熊.app",
+                  unit="分", total=limit, remaining=remain,
+                  purchased=0, gifted=limit, used=amount,
+                  quota_known=False, expires=expires, expires_days=days,
+                  note=f"Magpie 同一账号 · 已用 {amount or 0} / {limit or '?'} credits{pool}")
+    if remain is not None:
+        LEDGER_LINES.append(_balance_line("Raccoon", credits=remain))
+
+
 def inventory_opencode():
     """OpenCode Go 订阅：GET /zen/go/v1/usage 只回 5 小时/周/月三个百分比。
     本机没接 Go 就明确写「没接 Go」，别再说成「本地客户端没有积分」。"""
@@ -4309,6 +4466,12 @@ def main():
         say = human_error(e, "Doubao")
         log(f"[Doubao] {say}（原始：{e}）")
         items.append({"name": "豆包工作", "state": "error", "detail": say})
+    try:
+        items.append(collect_raccoon())
+    except Exception as e:
+        say = human_error(e, "Raccoon")
+        log(f"[Raccoon] {say}（原始：{e}）")
+        items.append({"name": "商汤小浣熊", "state": "error", "detail": say})
     finally:
         if started_wake:
             quit_wake()
@@ -4323,6 +4486,7 @@ def main():
     if not any(r.get("key") == "codearts" for r in INVENTORY):
         inventory_codearts()
     inventory_marvis()
+    inventory_raccoon()
     # 纯只读的余额盘查偶发抖动：等一秒重试一次。各 inventory_* 失败时写「读不到」、
     # 成功时按 key 覆盖同一行，所以重跑是安全的；领取链路一律不重试
     # （MiniMax 的 refresh token 一次性，重复消费会把账号踢下线）。
@@ -4354,6 +4518,7 @@ BALANCE_REFRESH = {
     "autoclaw": inventory_autoclaw,
     "codearts": inventory_codearts,
     "marvis": inventory_marvis,
+    "raccoon": inventory_raccoon,
 }
 
 
@@ -4517,7 +4682,7 @@ if __name__ == "__main__":
         i = sys.argv.index("--balance")
         key = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         if key not in BALANCE_REFRESH:
-            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek|autoclaw|codearts", file=sys.stderr)
+            print("用法: 领积分.py --balance qoder|trae|minimax|codebuddy|kimi|zcode|deepseek|autoclaw|codearts|raccoon", file=sys.stderr)
             sys.exit(2)
         sys.exit(refresh_balance([key]))
     sys.exit(main())

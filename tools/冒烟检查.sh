@@ -328,6 +328,20 @@ else
   bad "AutoClaw 连签卡片缺失，或与活跃奖励链重复记账"
 fi
 
+# ㉗ 商汤小浣熊：签到靠 setting_info（官方客户端打开同款调用），到没到账只认收入账单里的
+#    daily_grant/reward_grant（setting_info 返回不代表发了，插件 #1809）；额度取 Magpie 同份。
+if grep -Fq "def collect_raccoon" 领积分.py && \
+   grep -Fq "def _raccoon_income_bills" 领积分.py && \
+   grep -Fq '/api/web/office/v3/setting_info' 领积分.py && \
+   grep -Fq '/api/web/points/v2/bills' 领积分.py && \
+   grep -Fq 'if before > 0:' 领积分.py && \
+   grep -Fq 'items.append(collect_raccoon())' 领积分.py && \
+   grep -Fq '"Raccoon": return "商汤小浣熊"' Sources/main.swift; then
+  ok "商汤小浣熊签到（setting_info 触发 + 收入账单核对，先读后签）"
+else
+  bad "商汤小浣熊签到缺失，或没走「先读账单、未入账才触发」"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
