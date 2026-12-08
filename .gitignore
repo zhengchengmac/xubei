@@ -13,6 +13,7 @@ __pycache__/
 .deepseek-key
 .deepseek-expires
 .run.lock
+.doubao-attempt
 build/
 .DS_Store
 .qoder-pat

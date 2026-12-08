@@ -2585,7 +2585,9 @@ def collect_doubao():
     只放行 PC 客户端指纹，所以用 Magpie 保管库里的 Cookie + 桌面端参数直连；
     实测不带 a_bogus 也能过（服务端认的是 device_platform=desktop 指纹，不是签名）。
     安全闸：先只读查状态，已签就绝不发写请求；未签才签一次，失败不重试——
-    代签失败会作废当天额度（Magpie 实测），所以一天只赌一次、失败就等明天。"""
+    代签失败会作废当天额度（Magpie 实测），所以一天只赌一次、失败就等明天。
+    为什么要把「今天已试过」落盘：定时任务一天跑三轮（10/15/20 点），不记的话
+    上午失败后下午、晚上还会各再赌一次，恰好踩中风控最敏感的"连点重试"。"""
     try:
         cookie, info = _doubao_vault_credential()
     except RuntimeError as e:
@@ -2603,7 +2605,11 @@ def collect_doubao():
     if not st.get("claimable"):
         return {"name": "Doubao", "state": "none",
                 "detail": "今日签到暂不可领（去豆包电脑版看一眼）"}
-    # 到这里才发写请求：今天确实未签、且可领。失败不重试（重试正是风控最敏感的模式）
+    if _doubao_attempted_today():
+        return {"name": "Doubao", "state": "none",
+                "detail": "今天代签已经试过一次没成功，按规矩不再重试；明天自动再签"}
+    # 到这里才发写请求：今天确实未签、且可领。先落「已尝试」标记，失败不重试
+    _doubao_mark_attempt()
     try:
         r = _doubao_call("/alice/ug/campaign/landing/checkin", cookie, info,
                          {"scene": DOUBAO_SCENE})
@@ -2618,6 +2624,23 @@ def collect_doubao():
     record_doubao_grant(amount=amount)
     tail = f"，连签 {streak} 天" if streak else ""
     return {"name": "Doubao", "state": "claimed", "detail": f"签到 +{amount}{tail}"}
+
+
+DOUBAO_ATTEMPT_FILE = BASE_DIR / ".doubao-attempt"
+
+
+def _doubao_attempted_today():
+    try:
+        return DOUBAO_ATTEMPT_FILE.read_text(encoding="utf-8").strip() == f"{datetime.now():%Y-%m-%d}"
+    except OSError:
+        return False
+
+
+def _doubao_mark_attempt():
+    try:
+        _write_atomic(DOUBAO_ATTEMPT_FILE, f"{datetime.now():%Y-%m-%d}")
+    except OSError as e:
+        log(f"[Doubao] 尝试标记写不进去：{e}（仍按一次性原则，不在本轮重试）")
 
 
 def inventory_doubao():

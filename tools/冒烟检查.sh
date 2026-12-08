@@ -152,12 +152,13 @@ if grep -Fq "def collect_doubao" 领积分.py && \
    grep -Fq '"doubao_device_platform": "desktop"' 领积分.py && \
    grep -Fq 'if st.get("claimed"):' 领积分.py && \
    grep -Fq 'if not st.get("claimable"):' 领积分.py && \
+   grep -Fq 'if _doubao_attempted_today():' 领积分.py && \
    grep -Fq '/alice/ug/campaign/landing/checkin' 领积分.py && \
    grep -Fq 'items.append(collect_doubao())' 领积分.py && \
    grep -Fq '"Doubao": return "豆包工作"' Sources/main.swift; then
-  ok "豆包自动签到（桌面端指纹直连）：先查后签、已签不写、未签签一次不重试"
+  ok "豆包自动签到（桌面端指纹直连）：先查后签、已签不写、一天只签一次不重试"
 else
-  bad "豆包自动签到缺失，或缺「先查后签 / 已签不写 / 失败不重试」安全闸"
+  bad "豆包自动签到缺失，或缺「先查后签 / 已签不写 / 一天一次不重试」安全闸"
 fi
 
 # ⑫ 豆包签到到账记进台账（今日实领靠它显示）。金额优先用服务端实发，兜底周一 400、其余 200；
