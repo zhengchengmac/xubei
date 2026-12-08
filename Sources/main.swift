@@ -407,6 +407,8 @@ func stateWord(_ state: String) -> String {
     case "claimed": return "刚领到"
     case "already": return "已领过"
     case "none": return "没可领"
+    // idle = 今天本来就没活干（StepCode 活动批次等下一批），不是异常
+    case "idle": return "没可领"
     default: return "失败"
     }
 }
@@ -422,10 +424,13 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
 
     // 第一行：今天跑没跑、各家结果
     if let s = snapshot {
+        // idle（StepCode 活动批次等下一批）既不算领到，也不算失败，单独从分母里摘出去
+        let idle = s.items.filter { $0.state == "idle" }.count
+        let counted = s.items.count - idle
         let done = s.items.filter { $0.state == "claimed" || $0.state == "already" }.count
         let bad = s.items.filter { $0.state == "error" || $0.state == "none" }
         // 菜单栏只留数字（2026-11-08 使用者说不要显示「有异常」三个字）；有没有问题看菜单里第一行
-        title = running ? " 正在领…" : " \(done)/\(s.items.count)"
+        title = running ? " 正在领…" : " \(done)/\(counted)"
         let verdict = s.items.map { "\($0.name) \(stateWord($0.state))" }.joined(separator: "、")
         lines[0] = (s.date == today ? "今天 \(s.ran_at) 跑过：" : "最近一次 \(s.date) \(s.ran_at)：")
             + verdict
@@ -662,14 +667,13 @@ func shouldShow(_ snapshot: Status?, now: Date) -> Bool {
         // 结论不是今天的：过了早上 10 点（新一轮已开）还没拿到今天的结论，就算异常
         return Calendar.current.component(.hour, from: now) >= 10
     }
-    return s.items.contains { $0.state == "error" || $0.state == "none" }
-}
+    return s.items.contains { $0.state == "error" || $0.state == "none" }}
 
 /// 今天全部领齐、没有失败项：菜单栏不占「杯子 + 4/4」，只留一个勾
 func allClaimed(_ snapshot: Status?, running: Bool, now: Date) -> Bool {
     guard !running, let s = snapshot,
           s.date == dayFormat.string(from: now), !s.items.isEmpty else { return false }
-    return s.items.allSatisfy { $0.state == "claimed" || $0.state == "already" }
+    return s.items.allSatisfy { $0.state == "claimed" || $0.state == "already" || $0.state == "idle" }
 }
 
 /// 藏起来之后使用者还能双击 /Applications 里的 App 把它叫出来一会儿，不然连"立即领一次"都点不到

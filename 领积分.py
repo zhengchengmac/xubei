@@ -45,7 +45,7 @@ STATUS_FILE = BASE_DIR / "最新状态.txt"
 STATUS_JSON = BASE_DIR / "今日状态.json"
 LEDGER_FILE = BASE_DIR / "领积分台账.jsonl"
 INV_FILE = BASE_DIR / "积分盘查.json"
-WORDS = {"claimed": "已领到", "already": "已领过", "none": "没有可领", "error": "失败"}
+WORDS = {"claimed": "已领到", "already": "已领过", "none": "没有可领", "idle": "没可领", "error": "失败"}
 LEDGER_LINES = []          # 本次运行攒下的台账行，main 结束时一次性落盘
 INVENTORY = []             # 积分盘查：每家一条，main 结束时写 积分盘查.json
 QUIET = False              # --balance 单家刷新时不写日志
@@ -3047,7 +3047,8 @@ def collect_stepcode():
                 detail = f"活动额度没有可领的（剩 {_fmt_credits(residual)} credits，等下一批）"
         except RuntimeError:
             pass
-        return {"name": "StepCode", "state": "none", "detail": detail}
+        # idle 不是异常：活动批次「领完等下一批」是常态，菜单栏不该因此常驻
+        return {"name": "StepCode", "state": "idle", "detail": detail}
     try:
         before_series = {str(g.get("series_code") or "") for g in _stepcode_grants(login)[2]}
     except RuntimeError:
