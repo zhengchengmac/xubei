@@ -2591,22 +2591,22 @@ def collect_doubao():
     try:
         cookie, info = _doubao_vault_credential()
     except RuntimeError as e:
-        return {"name": "Doubao", "state": "error", "detail": str(e)}
+        return {"name": "豆包工作", "state": "error", "detail": str(e)}
     try:
         st = _doubao_signin_state(cookie, info)
     except RuntimeError as e:
-        return {"name": "Doubao", "state": "error", "detail": str(e)}
+        return {"name": "豆包工作", "state": "error", "detail": str(e)}
     if not st.get("found"):
-        return {"name": "Doubao", "state": "none", "detail": "这个账号没投放签到活动"}
+        return {"name": "豆包工作", "state": "none", "detail": "这个账号没投放签到活动"}
     if st.get("claimed"):
         record_doubao_grant(amount=int(st.get("points") or 0))
         streak = f"，连签 {st['streak']} 天" if st.get("streak") else ""
-        return {"name": "Doubao", "state": "already", "detail": f"今日已签{streak}"}
+        return {"name": "豆包工作", "state": "already", "detail": f"今日已签{streak}"}
     if not st.get("claimable"):
-        return {"name": "Doubao", "state": "none",
+        return {"name": "豆包工作", "state": "none",
                 "detail": "今日签到暂不可领（去豆包电脑版看一眼）"}
     if _doubao_attempted_today():
-        return {"name": "Doubao", "state": "none",
+        return {"name": "豆包工作", "state": "none",
                 "detail": "今天代签已经试过一次没成功，按规矩不再重试；明天自动再签"}
     # 到这里才发写请求：今天确实未签、且可领。先落「已尝试」标记，失败不重试
     _doubao_mark_attempt()
@@ -2614,16 +2614,16 @@ def collect_doubao():
         r = _doubao_call("/alice/ug/campaign/landing/checkin", cookie, info,
                          {"scene": DOUBAO_SCENE})
     except RuntimeError as e:
-        return {"name": "Doubao", "state": "error", "detail": f"代签没成功：{e}（明天再试）"}
+        return {"name": "豆包工作", "state": "error", "detail": f"代签没成功：{e}（明天再试）"}
     data = r.get("data") or {}
     if r.get("code") not in (0, None) and not data.get("checked_in"):
-        return {"name": "Doubao", "state": "error",
+        return {"name": "豆包工作", "state": "error",
                 "detail": f"代签被拒（code={r.get('code')}），今天别再去电脑版点了"}
     amount = int(data.get("reward_amount") or (st.get("points") or 0) or 0)
     streak = data.get("continuous_days") or st.get("streak")
     record_doubao_grant(amount=amount)
     tail = f"，连签 {streak} 天" if streak else ""
-    return {"name": "Doubao", "state": "claimed", "detail": f"签到 +{amount}{tail}"}
+    return {"name": "豆包工作", "state": "claimed", "detail": f"签到 +{amount}{tail}"}
 
 
 DOUBAO_ATTEMPT_FILE = BASE_DIR / ".doubao-attempt"
@@ -4308,7 +4308,7 @@ def main():
     except Exception as e:
         say = human_error(e, "Doubao")
         log(f"[Doubao] {say}（原始：{e}）")
-        items.append({"name": "Doubao", "state": "error", "detail": say})
+        items.append({"name": "豆包工作", "state": "error", "detail": say})
     finally:
         if started_wake:
             quit_wake()
