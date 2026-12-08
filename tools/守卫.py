@@ -178,7 +178,7 @@ def main():
                 svc_map = {"Qoder": "Qoder", "Trae": "Trae", "MiniMax": "MiniMax",
                            "WorkBuddy": "CodeBuddy", "AutoClaw": "AutoClaw",
                            "CodeArts": "CodeArts", "豆包工作": "Doubao",
-                           "商汤小浣熊": "Raccoon"}
+                           "商汤小浣熊": "Raccoon", "StepCode": "StepCode"}
                 missing = [n for n in (claimed_names & set(svc_map))
                            if svc_map[n] not in counted]
                 check("已领成功的家今天都有台账记录", not missing,

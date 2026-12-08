@@ -85,6 +85,7 @@ struct InvApp: Codable {
     var switchable: Bool? = nil    // 有没有登录快照（没快照切不了）
     var claimed: Double? = nil     // 本机台账累计领到的分数（README 定义的「领」）
     var today_claimed: Double? = nil  // 今天实际领到的积分，由台账按本地日期现算
+    var today_claimed_unit: String? = nil  // 今日实领的单位（StepCode 是 credits，其余是分）
     var state_text: String? = nil  // 菜单里直接显示的短原因：掉登录 / 没接口 / 没接 Go / 用不了
     var usable: Bool? = nil        // false=余额还有但实际跑不了任务，折进失效区
     var current: Bool? = nil       // 一家多行里「当前在用」的那个（ZCode 双模型，采集器按最近任务标的）
@@ -245,7 +246,8 @@ func isExpiringSoon(_ app: InvApp) -> Bool {
 let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy"]
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
-    ledger.filter { $0.type == "grant" }
+    // 只收「分」：到期看板的小字写的是「N 分到期」，StepCode 的 credits 混进来会读成 2 亿「分」
+    ledger.filter { $0.type == "grant" && ($0.unit ?? "分") == "分" }
         .compactMap { row -> Expiry? in
             guard let text = row.expires_at, let when = parseStamp(text), when > now else { return nil }
             var label = row.service ?? "?"
@@ -549,7 +551,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
 
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode"] {
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
         for group in snapshotGroups(svc) {
@@ -732,7 +734,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -760,8 +762,7 @@ func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
     case "CodeBuddy": return "WorkBuddy"
     case "Doubao": return "豆包工作"
     case "Raccoon": return "商汤小浣熊"
-    default: return svc
-    }
+    default: return svc    }
 }
 
 /// 台账服务名 → 那一行自己的单位（Marvis 是 token、DeepSeek 是元、其余多为分）。
@@ -784,13 +785,18 @@ func amountWithUnit(_ n: Double, _ unit: String) -> String {
 
 /// 每家今天实际领到的积分：只认台账里单位是分的 grant / bonus，按本机日期归天。
 /// Qoder 导入账号各看各的；今天没领或没有领取通道的家明确显示 0，不拿累计数冒充。
+/// 今日实领的单位：StepCode 领的是活动额度 credits，其余家都是「分」。
+let CLAIMED_UNIT: [String: String] = ["stepcode": "credits"]
+
 func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [InvApp] {
     let today = dayFormat.string(from: now)
-    var totals: [String: Double] = [:]
+    var totals: [String: Double] = [:]   // "service\x00unit" -> 今日合计
     var qoderAccounts: [String: Double] = [:]
     for line in ledger {
-        guard line.type == "grant" || line.type == "bonus", (line.unit ?? "分") == "分",
-              let service = line.service else { continue }
+        guard line.type == "grant" || line.type == "bonus", let service = line.service else { continue }
+        let unit = line.unit ?? "分"
+        // StepCode 的活动额度按 credits 记，其余家领到的都是「分」
+        guard unit == "分" || unit == "credits" else { continue }
         let day: String
         if let date = line.date, !date.isEmpty {
             day = String(date.prefix(10))
@@ -801,7 +807,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
         }
         guard day == today else { continue }
         let amount = Double(line.amount ?? 0)
-        totals[service, default: 0] += amount
+        totals[service + "\u{0}" + unit, default: 0] += amount
         if service == "Qoder", let account = line.account, !account.isEmpty {
             qoderAccounts[account, default: 0] += amount
         }
@@ -809,16 +815,20 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
     let serviceNames = ["qoder": "Qoder", "trae": "Trae",
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                         "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
-                        "marvis": "Marvis", "raccoon": "Raccoon"]
+                        "marvis": "Marvis", "raccoon": "Raccoon", "stepcode": "StepCode"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0
+        let unit = CLAIMED_UNIT[family] ?? "分"
         if family == "qoder", let uid8 = app.uid8, !uid8.isEmpty {
             row.today_claimed = qoderAccounts[uid8] ?? 0
+            row.today_claimed_unit = "分"
         } else if let service = serviceNames[family] {
-            row.today_claimed = totals[service] ?? 0
+            row.today_claimed = totals[service + "\u{0}" + unit] ?? 0
+            row.today_claimed_unit = unit
         } else {
             row.today_claimed = 0
+            row.today_claimed_unit = "分"
         }
         return row
     }
@@ -1355,7 +1365,8 @@ final class AppBarRow: NSView {
             detail = detail.isEmpty ? "当前在用" : "当前在用 · " + detail
         }
         let earned = app.today_claimed ?? 0
-        let earnedText = earned > 0 ? "今日 +\(fmtAmount(earned)) 分" : "今日 0 分"
+        let earnedUnit = app.today_claimed_unit ?? "分"
+        let earnedText = earned > 0 ? "今日 +\(fmtAmount(earned)) \(earnedUnit)" : "今日 0 \(earnedUnit)"
         let detailText = NSMutableAttributedString(string: earnedText, attributes: [
             .font: NSFont.systemFont(ofSize: 10.5),
             .foregroundColor: earned > 0 ? NSColor.systemGreen : .secondaryLabelColor,
@@ -1587,6 +1598,7 @@ let SUPPORTED: [String: (key: String, path: String)] = [
     "com.tencent.mac.marvis": ("marvis", "/Applications/Marvis.app"),
     "com.work.pc.doubao": ("doubao", "/Applications/DoubaoWork.app"),
     "com.sensetime.desktop.raccoon": ("raccoon", "/Applications/商汤小浣熊.app"),
+    "com.stepfun.stepcode": ("stepcode", "/Applications/StepCode.app"),
 ]
 
 /// 【2026-11-25 删除，留作警示】不要再把额度文字画进 NSImage。
@@ -2642,7 +2654,7 @@ if CommandLine.arguments.contains("--dump") {
         for a in apps {
             let when = (a.expires?.isEmpty == false) ? "  有效期: \(a.expires!)" : ""
             let state = (a.state_text?.isEmpty == false) ? "  · \(a.state_text!)" : ""
-            let earned = "  今日实领: \(fmtAmount(a.today_claimed ?? 0)) 分"
+            let earned = "  今日实领: \(fmtAmount(a.today_claimed ?? 0)) \(a.today_claimed_unit ?? "分")"
             // 一家多行时菜单栏只显示「当前在用」那行，这里标出来才核对得了是哪一行
             let current = a.current == true ? "  【当前在用】" : ""
             if let total = a.total, let remaining = a.remaining {

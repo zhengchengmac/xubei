@@ -5,7 +5,7 @@
 ## 常用命令
 
 - **统一门禁（改完必跑）**：`/opt/homebrew/bin/just check`（跑 `shellcheck` + `ruff` 致命错检查 + `tools/冒烟检查.sh` + `gitleaks`，全程只读）
-- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库 36 项语法与回归闸门，不 build、不联网、不碰运行态）
+- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库 37 项语法与回归闸门，不 build、不联网、不碰运行态）
 - **健康守卫**：`/opt/homebrew/bin/python3 tools/守卫.py`（巡检常驻进程、数据新鲜度、台账与安装版本）
 - **构建与部署**：平时跑构建目录测试版；验收通过、准备发正式版时再跑 `./build.sh`（编译 → 切 icns → 写 Info.plist → 固定证书签名 → 同步 `/Applications/续杯.app` 并清理 `build/续杯.app` → 注册定时任务 `com.eric.agent-points` → 重载菜单栏常驻 `com.eric.agent-points.menubar`）。正式版回退用 git tag / GitHub Releases / Time Machine。
 - **首次安装**：`./install.sh`（建 `.venv`、装依赖、写 LaunchAgent、打包；需 Eric 单独确认，冒烟/测试禁止执行）
@@ -30,6 +30,7 @@
   - 豆包工作签到只走电脑版指纹直连（`device_platform=desktop` + 保管库 Cookie，不带 a_bogus 实测可过）；**先只读查状态、已签绝不写、未签才签一次、失败不重试**——网页指纹代签会被拒 710010702 并作废当天额度。
   - 腾讯 Marvis 仅限只读额度，无签到通道。
   - 商汤小浣熊签到只走 `setting_info`（官方客户端打开同款调用）+ 收入账单 daily_grant 核对；先读账单、未入账才触发，登录态只读 Magpie 存好的 access。
+  - StepCode 活动额度：`GetCreditCampaigns` 说可领才调 `ClaimCreditCampaign`；领没领到以 `ListMyCreditGrants` 账单为准。会话只读 `~/.stepcode/step-login.json`，**不刷新、不写回**（那是 StepCode 桌面端的 refresh token）；请求必须带 `x-step-client: stepcode-desktop` 与 `StepCode/<版本>` UA（StepFun WAF 对含 magpie 的 UA 一律 403）。
 - **口径与显示红线**：
   - 接口未给总量时不编分母、不造假 100%（MiniMax 官方回退、AutoClaw 缺本轮峰值均 `total=None` 显绝对值）。
   - 菜单栏文字统一经 `setMenubarTitle` 走系统 `button.title`，禁止自绘字色（防浅色偏好 + 深色菜单栏黑字黑底）。

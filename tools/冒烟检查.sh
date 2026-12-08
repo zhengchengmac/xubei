@@ -353,6 +353,20 @@ else
   bad "WorkBuddy 已签补记缺失——今日实领会一直是 0"
 fi
 
+# ㉙ StepCode 活动额度：GetCreditCampaigns 说可领才调 ClaimCreditCampaign 领一次；
+#    领没领到以重读 ListMyCreditGrants 账单为准。会话只读 ~/.stepcode/step-login.json，不刷新不写回。
+if grep -Fq "def collect_stepcode" 领积分.py && \
+   grep -Fq 'GetCreditCampaigns' 领积分.py && \
+   grep -Fq 'ClaimCreditCampaign' 领积分.py && \
+   grep -Fq 'has_available_activity' 领积分.py && \
+   grep -Fq 'ListMyCreditGrants' 领积分.py && \
+   grep -Fq 'items.append(collect_stepcode())' 领积分.py && \
+   grep -Fq '"com.stepfun.stepcode"' Sources/main.swift; then
+  ok "StepCode 活动额度领取（先查可领、领后按账单核对）"
+else
+  bad "StepCode 采集缺失，或没走「先查 GetCreditCampaigns、领后账单核对」"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
