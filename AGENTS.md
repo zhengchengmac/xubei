@@ -27,7 +27,7 @@
 - **受限会话 `Bootstrap failed: 5`**：AI 终端会话无权向 gui 域注册 launchd 服务，这不是 plist 或签名错误；`build.sh` 已写好先停旧进程再 `open -a` 兜底，用户自开终端可执行 `launchctl bootstrap` 立刻恢复。
 - **第三方只读边界**：
   - AutoClaw / CodeArts 只读 Magpie 已存凭据，绝不自己登录或刷新令牌（一次性 refresh token 会互踢下线）。
-  - 豆包工作严格只读、绝不代签（网页侧调签到接口会被拒 710010702 并作废当天额度），只读 Magpie 状态并在已签后记当日奖励。
+  - 豆包工作签到只走电脑版指纹直连（`device_platform=desktop` + 保管库 Cookie，不带 a_bogus 实测可过）；**先只读查状态、已签绝不写、未签才签一次、失败不重试**——网页指纹代签会被拒 710010702 并作废当天额度。
   - 腾讯 Marvis 仅限只读额度，无签到通道。
 - **口径与显示红线**：
   - 接口未给总量时不编分母、不造假 100%（MiniMax 官方回退、AutoClaw 缺本轮峰值均 `total=None` 显绝对值）。

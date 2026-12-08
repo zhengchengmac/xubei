@@ -143,27 +143,31 @@ else
   bad "AutoClaw / CodeArts 采集器缺失，或出现了自己刷新令牌的代码"
 fi
 
-# ⑪ 豆包工作只读：签到接口从网页侧调会被拒（710010702）且失败那一下会作废当天额度，
-#    所以绝不代签——只从 Magpie 读额度和「今日签没签」，没签时提醒去豆包电脑版点
-if grep -Fq "def inventory_doubao" 领积分.py && \
-   grep -Fq 'magpie_quota_windows("doubao")' 领积分.py && \
-   grep -Fq '(signin or {}).get("name")' 领积分.py && \
-   grep -Fq 'state = "状态未知"' 领积分.py && \
-   ! grep -qE "def collect_doubao|campaign/landing/checkin|item/reward/claim" 领积分.py && \
+# ⑪ 豆包自动签到（2026-12-08 起）：活动只放行 PC 客户端指纹，所以用 Magpie 保管库的 Cookie +
+#    桌面端参数（device_platform=desktop）直连代签，不带 a_bogus 也能过。三层安全闸必须都在：
+#    先只读查状态、已签绝不写、未签才签一次且失败不重试（代签失败会作废当天额度）。
+if grep -Fq "def collect_doubao" 领积分.py && \
+   grep -Fq "def _doubao_signin_state" 领积分.py && \
+   grep -Fq "def _doubao_vault_credential" 领积分.py && \
+   grep -Fq '"doubao_device_platform": "desktop"' 领积分.py && \
+   grep -Fq 'if st.get("claimed"):' 领积分.py && \
+   grep -Fq 'if not st.get("claimable"):' 领积分.py && \
+   grep -Fq '/alice/ug/campaign/landing/checkin' 领积分.py && \
+   grep -Fq 'items.append(collect_doubao())' 领积分.py && \
    grep -Fq '"Doubao": return "豆包工作"' Sources/main.swift; then
-  ok "豆包工作只读（不代签），额度与签到状态取自 Magpie"
+  ok "豆包自动签到（桌面端指纹直连）：先查后签、已签不写、未签签一次不重试"
 else
-  bad "豆包工作出现了代签代码，或只读读数缺失——代签会作废当天额度"
+  bad "豆包自动签到缺失，或缺「先查后签 / 已签不写 / 失败不重试」安全闸"
 fi
 
-# ⑫ 豆包在电脑版签过之后，续杯要自动把当日奖励记进台账（今日实领靠它显示）。
-#    金额按官方规则：周一 400、其余 200；grant_id 带日期，同一天只记一条。
+# ⑫ 豆包签到到账记进台账（今日实领靠它显示）。金额优先用服务端实发，兜底周一 400、其余 200；
+#    grant_id 带日期，同一天只记一条。
 if grep -Fq "def record_doubao_grant" 领积分.py && \
    grep -Fq "if signed:" 领积分.py && \
    grep -Fq "record_doubao_grant()" 领积分.py && \
    grep -Fq 'now.isoweekday() == 1 else 200' 领积分.py && \
    grep -Fq 'gid = f"doubao-{day}"' 领积分.py; then
-  ok "豆包签到后自动记当日奖励（周一 400 / 其余 200，同一天只记一条）"
+  ok "豆包签到后自动记当日奖励（服务端实发优先，兜底周一 400 / 其余 200，同日一条）"
 else
   bad "豆包签到入账逻辑缺失，今日实领会一直显示 0"
 fi
