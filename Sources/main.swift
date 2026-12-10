@@ -1855,6 +1855,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 前台或轮播展示的那家正在消耗时，菜单栏图标同步闪烁（相位同样挂全局时钟）：
     /// 不开菜单也能看出"此刻正在扣哪家的额度"。停耗 120 秒后由 refresh 恢复常亮。
     func updateMenubarBlink(apps: [InvApp]) {
+        // 关掉开关就立刻常亮：不留半闪的定时器，也不用等下一轮 refresh
+        guard menubarBlinkEnabled else {
+            menubarBlinkTimer?.invalidate()
+            menubarBlinkTimer = nil
+            frontmostBurnAt = nil
+            menubarBlinkRatio = nil
+            status?.button?.alphaValue = 1
+            return
+        }
         let frontBurning = activeKey.flatMap { key in
             statusRows(key: key, apps: apps).first(where: { isBurning($0) })
         }
@@ -1891,7 +1900,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     let CAROUSEL_KEY = "menubarCarouselBurning"
     let ICON_ONLY_KEY = "menubarIconOnly"
+    let BLINK_KEY = "menubarBlinkEnabled"
     let CAROUSEL_HOLD: TimeInterval = 3   // 每家停留约 3 秒，由专用轮播定时器驱动
+
+    // 为什么用 object 判断存在性：这个开关默认是开的，UserDefaults.bool 在键不存在时返回 false，
+    // 直接读会把「从没设过」当成「被关掉」，一升级就把闪烁悄悄关没了。
+    var menubarBlinkEnabled: Bool {
+        UserDefaults.standard.object(forKey: BLINK_KEY) as? Bool ?? true
+    }
+
+    @objc func toggleMenubarBlink() {
+        UserDefaults.standard.set(!menubarBlinkEnabled, forKey: BLINK_KEY)
+        refresh()
+    }
 
     var iconOnlyEnabled: Bool {
         UserDefaults.standard.bool(forKey: ICON_ONLY_KEY)
@@ -2351,6 +2372,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hideTiny.state = UserDefaults.standard.bool(forKey: "hideOnePercent") ? .on : .off
         hideTiny.toolTip = "勾上：剩余不足 1% 的行收进「已失效 / 读不到」，主区只留还能用的；取消：照常显示"
         actionRoot.addItem(hideTiny)
+        let blink = NSMenuItem(title: "菜单栏图标闪烁提醒",
+                               action: #selector(toggleMenubarBlink), keyEquivalent: "")
+        blink.target = self
+        blink.state = menubarBlinkEnabled ? .on : .off
+        blink.toolTip = "勾上：某家正在消耗额度时菜单栏图标跟着闪（消耗越快闪得越急）；取消：图标常亮，不再闪"
+        actionRoot.addItem(blink)
         let iconOnly = NSMenuItem(title: "菜单栏只显示图标（不显示积分）",
                                   action: #selector(toggleIconOnly), keyEquivalent: "")
         iconOnly.target = self

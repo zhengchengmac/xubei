@@ -378,6 +378,18 @@ else
   bad "魔搭社区出现了代签调用，或只读盘查缺失——代签违反魔搭用户协议"
 fi
 
+# ㉛ 菜单栏图标闪烁开关：默认必须是开的（键不存在时按开算，不能用 bool 直接读，
+#    否则一升级就把闪烁悄悄关没了）；关掉后要立刻常亮、不留定时器
+if grep -Fq 'let BLINK_KEY = "menubarBlinkEnabled"' Sources/main.swift && \
+   grep -Fq 'UserDefaults.standard.object(forKey: BLINK_KEY) as? Bool ?? true' Sources/main.swift && \
+   grep -Fq 'func toggleMenubarBlink' Sources/main.swift && \
+   grep -Fq 'guard menubarBlinkEnabled else {' Sources/main.swift && \
+   grep -Fq '菜单栏图标闪烁提醒' Sources/main.swift; then
+  ok "菜单栏图标闪烁开关在（默认开，关掉立刻常亮）"
+else
+  bad "菜单栏闪烁开关缺失，或默认值不是「开」——升级会把闪烁悄悄关没"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0
