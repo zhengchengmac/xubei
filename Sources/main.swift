@@ -1767,7 +1767,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: interval = 15
         }
         if !force, let last = lastBalance[key], Date().timeIntervalSince(last) < interval { return }
-        lastBalance[key] = Date()
         runBalanceTask(["--balance", key])
     }
 
@@ -1775,7 +1774,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 不管前台有没有在用某家都跑；前台那家另外按 15 秒档单独刷。
     func refreshBalanceAll() {
         guard balanceProcess == nil else { return }
-        lastBalanceAll = Date()
         runBalanceTask(["--balance-all"])
     }
 
@@ -1786,10 +1784,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         task.currentDirectoryURL = URL(fileURLWithPath: PROJECT)
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
-        task.terminationHandler = { [weak self] _ in
+        task.terminationHandler = { [weak self] task in
             DispatchQueue.main.async {
-                self?.balanceProcess = nil
-                self?.refresh()
+                guard let self else { return }
+                self.balanceProcess = nil
+                self.refresh()
+                // 为什么：脚本用退出码 3 说"另一轮正占着锁，这次什么都没刷"，不能记成"刚刷过"，
+                // 否则要干等到下一个节流间隔才会重试；退出码 1 是跑了但有某家没读到位，其余家已刷新，照常记
+                guard task.terminationStatus != 3 else { return }
+                self.lastBalanceAll = Date()
+                if args.count == 2, args[0] == "--balance" {
+                    self.lastBalance[args[1]] = Date()
+                }
             }
         }
         do {
@@ -2401,14 +2407,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         task.executableURL = URL(fileURLWithPath: PYTHON)
         task.arguments = [SCRIPT]
         task.currentDirectoryURL = URL(fileURLWithPath: PROJECT)
-        task.terminationHandler = { [weak self] _ in
+        task.terminationHandler = { [weak self] task in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.running = false
                 self.refresh()
-                let text = self.snapshot.map { s in
-                    "今天 \(s.ran_at)：" + s.items.map { "\($0.name) \($0.detail)" }.joined(separator: "；")
-                } ?? "跑完了，但状态文件没写出来"
+                // 为什么：只看"进程结束了"会把上一次的旧结果当成这次刚跑出来的；
+                // 退出码 3 是脚本在说"另一轮正在跑，本次跳过"
+                let text: String
+                if task.terminationStatus == 3 {
+                    text = "后台正好有一轮在跑，这次跳过了，没有新结果。等那一轮跑完，菜单栏会自动更新。"
+                } else if task.terminationStatus != 0 {
+                    text = "这次没有跑完（退出码 \(task.terminationStatus)）。点「看今天的记录」查原因。"
+                } else {
+                    text = self.snapshot.map { s in
+                        "今天 \(s.ran_at)：" + s.items.map { "\($0.name) \($0.detail)" }.joined(separator: "；")
+                    } ?? "跑完了，但状态文件没写出来"
+                }
                 let alert = NSAlert()
                 alert.messageText = "领积分"
                 alert.informativeText = text

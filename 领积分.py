@@ -388,6 +388,8 @@ def ensure_wake():
             return port, True
         if proc.poll() is not None:
             break
+    proc.kill()
+    proc.wait()
     raise RuntimeError(f"QoderWake 守护进程起不来（退出码 {proc.poll()}）")
 
 
@@ -1094,7 +1096,7 @@ def collect_qoder(port, cookie):
     # 另一套活动（如周年庆送免费调用），今天查是空的，有货就顺手领
     try:
         acts = (wake_get(port, cookie, "/api/user/activity") or {}).get("activities") or []
-    except RuntimeError as e:
+    except Exception as e:
         log(f"[Qoder] 活动列表跳过: {e}")
         acts = []
     for a in acts:
@@ -1606,7 +1608,10 @@ def minimax_token():
     if not MINIMAX_AUTH.exists():
         raise RuntimeError("没找到 MiniMax Code 登录文件，打开一次它登录")
     with _minimax_lock():
-        data = json.loads(MINIMAX_AUTH.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(MINIMAX_AUTH.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise RuntimeError("MiniMax Code 登录文件损坏，打开它重新登录") from e
         records = data.get("records") or {}
         if not records:
             raise RuntimeError("MiniMax Code 没有已登录账号")
@@ -1746,7 +1751,7 @@ def inventory_minimax():
         return
     try:
         token = minimax_token()
-    except RuntimeError as e:
+    except Exception as e:
         inventory_add("minimax", "MiniMax Code", "/Applications/MiniMax Code.app",
                       note=str(e), state_text=short_state(str(e)))
         return
@@ -4774,7 +4779,7 @@ def quit_wake():
 def main():
     if not acquire_run_lock(90):
         log("另一轮正在运行，本次跳过")
-        return 0
+        return 3   # 为什么是 3：菜单栏 App 认这个退出码，弹"本次跳过"而不是上一次的旧结果
     log("=" * 46)
     started_wake = False
     items = []
@@ -4953,7 +4958,7 @@ def refresh_balance(keys):
     多目标时并发拉取、主线程统一合并写入，避免单家超时拖死整轮。"""
     global QUIET
     if not acquire_run_lock():
-        return 0
+        return 3   # 同 main()：让菜单栏知道这次没刷新，别把它算成刚刷过
     QUIET = True
     INVENTORY.clear()
     failed = []
