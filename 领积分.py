@@ -2791,7 +2791,7 @@ def record_doubao_grant(now=None, amount=None):
 # 每日积分（+300/天，每笔 7 天有效）。这里照它的调用直连接口，再用收入账单里当天的
 # daily_grant 核对到没到账——插件作者实测 setting_info 返回不代表发了（plugins #1809），
 # 唯一可靠的判据是账单。先读账单、没有才调 setting_info；接口幂等，失败下一轮自动再试。
-RACCOON_BASE = "https://xiaohuanxiong.com"
+RACCOON_BASE = "https://www.xiaohuanxiong.com"
 RACCOON_CLIENT_HEADERS = {"X-Client-Platform": "desktop-mac", "X-Client-Version": "v1.0.0",
                           "X-Raccoon-Language": "zh"}
 
@@ -2881,18 +2881,26 @@ def record_raccoon_grant(amount):
 
 def collect_raccoon():
     """商汤小浣熊每日签到（+300/天）。先读账单：今天已有 daily_grant 就只记账；
-    没有才调一次 setting_info（官方客户端打开同款调用）触发发放，再读账单核对。"""
+    没有才调一次 setting_info（官方客户端打开同款调用）触发发放，并识别 daily_point_claim
+    （2026-12-09 起部分/全部账号改为需过阿里云人机验证码手动领取，plugins#2211）。"""
     try:
         token = _raccoon_token()
         before = _raccoon_today_grant(_raccoon_income_bills(token))
         if before > 0:
             record_raccoon_grant(before)
             return {"name": "商汤小浣熊", "state": "already", "detail": f"今日已签到（+{before}）"}
-        _raccoon_get("/api/web/office/v3/setting_info", token)
+        info = _raccoon_get("/api/web/office/v3/setting_info", token)
         after = _raccoon_today_grant(_raccoon_income_bills(token))
         if after > 0:
             record_raccoon_grant(after)
             return {"name": "商汤小浣熊", "state": "claimed", "detail": f"签到 +{after}"}
+        dpc = info.get("daily_point_claim") if isinstance(info, dict) else None
+        if isinstance(dpc, dict) and dpc.get("enabled") is True:
+            st = str(dpc.get("status") or "")
+            if st == "claimed":
+                return {"name": "商汤小浣熊", "state": "already", "detail": "今日每日积分已领取"}
+            if st == "claimable":
+                return {"name": "商汤小浣熊", "state": "none", "detail": "今日每日积分需过阿里云验证码（https://www.xiaohuanxiong.com/work）"}
         return {"name": "商汤小浣熊", "state": "none", "detail": "今日每日积分未入账（下一轮再查）"}
     except RuntimeError as e:
         return {"name": "商汤小浣熊", "state": "error", "detail": str(e)}
