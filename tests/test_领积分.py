@@ -231,3 +231,29 @@ def test_workbuddy_resource_points_are_not_counted_as_credits(isolated, monkeypa
     row = mod.INVENTORY[0]
     assert row["remaining"] == 500 and row["total"] == 500, "把资源点当成分加进去了"
     assert "资源点 15000" in row["note"]
+
+
+def test_raccoon_grant_and_rows_are_per_account(isolated, monkeypatch):
+    """小浣熊两个账号：grant_id 各带账号、盘查各出一行，额度按 user==accountId 配对。"""
+    rec1 = {"access": "r1", "uid": "pu-1", "accountId": "Raccoon-pu-1", "cardName": "130****2775"}
+    rec2 = {"access": "r2", "uid": "pu-2", "accountId": "Raccoon-pu-2", "phone": "177****2775"}
+    fake_magpie_auth(isolated, monkeypatch, {"raccoon": rec1, "raccoon#zz": rec2})
+    mod.record_raccoon_grant(300, rec1, primary=True)
+    mod.record_raccoon_grant(300, rec2, primary=False)
+    mod.record_raccoon_grant(300, rec2, primary=False)
+    gids = [l["grant_id"] for l in mod.LEDGER_LINES]
+    assert len(gids) == 2 and len(set(gids)) == 2
+    assert any(l.get("account_name") == "177****2775" for l in mod.LEDGER_LINES)
+
+    monkeypatch.setattr(mod, "magpie_providers", lambda provider, ttl=5.0: [
+        {"provider": "raccoon", "user": "Raccoon-pu-1", "windows": [
+            {"name": "Credits", "amount": 100, "limit": 500},
+            {"name": "Daily pool", "amount": 0, "limit": 300}]},
+        {"provider": "raccoon", "user": "Raccoon-pu-2", "windows": [
+            {"name": "Credits", "amount": 0, "limit": 600}]},
+    ])
+    mod.inventory_raccoon()
+    assert [r["key"] for r in mod.INVENTORY] == ["raccoon", f"raccoon-{mod.magpie_account_id(rec2)}"]
+    assert [r["remaining"] for r in mod.INVENTORY] == [400, 600]
+    bal = [l for l in mod.LEDGER_LINES if l["type"] == "balance"]
+    assert [l.get("account") for l in bal] == [None, mod.magpie_account_id(rec2)]

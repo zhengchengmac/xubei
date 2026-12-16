@@ -496,7 +496,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
         if svc == "Qoder", let acct = line.account, !acct.isEmpty {
             inflowsBySvcDay["Qoder|\(acct)", default: [:]][day, default: 0] += amt
         }
-        if svc == "LobsterAI" || svc == "CodeBuddy" {
+        if MULTI_ACCOUNT_SERVICES.contains(svc) {
             // 多账号：带 account 的行算那个账号的，老行（没 account）算主账号的
             inflowsBySvcDay["\(svc)|\(line.account ?? "")", default: [:]][day, default: 0] += amt
         }
@@ -546,7 +546,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                 }
             }
         }
-        if svc == "LobsterAI" || svc == "CodeBuddy" {
+        if MULTI_ACCOUNT_SERVICES.contains(svc) {
             // 多账号：按 account 分组各列一行；老行没 account 算主账号（家族本体那行）
             var grouped: [String: [String: (Double, Double?)]] = [:]
             var order: [String] = []
@@ -557,7 +557,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
                     grouped[acct]?[d] = (c, nil)
                 }
             }
-            let base = svc == "LobsterAI" ? "lobsterai" : "codebuddy"
+            let base = svc.lowercased()
             return order.compactMap { acct -> (String, String, [(String, Double, Double?)])? in
                 guard let byDate = grouped[acct], !byDate.isEmpty else { return nil }
                 let key = acct.isEmpty ? base : base + "-" + acct
@@ -767,10 +767,10 @@ let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "ma
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint，
-/// 以及多账号的 codebuddy-<账号> / lobsterai-<账号>。
+/// 以及多账号的 codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号>。
 /// 返回 (家族, 家族内序号)，非数字后缀排在家族末尾（9），家族本体是 -1。
 func appFamily(_ key: String) -> (String, Int) {
-    for base in ["zcode", "qoder", "codebuddy", "lobsterai"] {
+    for base in ["zcode", "qoder", "codebuddy", "lobsterai", "raccoon"] {
         if key == base { return (base, -1) }
         if key.hasPrefix(base + "-") {
             return (base, Int(key.dropFirst(base.count + 1)) ?? 9)
@@ -778,6 +778,9 @@ func appFamily(_ key: String) -> (String, Int) {
     }
     return (key, -1)
 }
+
+/// 一家多个账号的家：盘查行 key 是「家族-账号」，今日实领和消耗行按账号各算各的。
+let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon"]
 
 /// 台账里的 service 名是历史键，改了就切断趋势，所以只在显示时映射成现在的 App 名。
 /// CodeBuddy CN 2026-11-25 已卸载，签到改由 WorkBuddy 提供（同一账号同一套分）。
@@ -843,7 +846,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
         if service == "Qoder", let account = line.account, !account.isEmpty {
             qoderAccounts[account, default: 0] += amount
         }
-        if service == "LobsterAI" || service == "CodeBuddy" {
+        if MULTI_ACCOUNT_SERVICES.contains(service) {
             // 多账号：带 account 的行算那个账号的，老行（没 account）算主账号的
             multiAccounts[service + "\u{0}" + (line.account ?? ""), default: 0] += amount
         }
@@ -861,7 +864,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
             row.today_claimed = qoderAccounts[uid8] ?? 0
             row.today_claimed_unit = "分"
         } else if let service = serviceNames[family] {
-            if service == "LobsterAI" || service == "CodeBuddy" {
+            if MULTI_ACCOUNT_SERVICES.contains(service) {
                 // 多账号：家族本体那行拿没带 account 的老行，带后缀的行拿自己那本账
                 let acct = app.key == family ? "" : String(app.key.dropFirst(family.count + 1))
                 row.today_claimed = multiAccounts[service + "\u{0}" + acct] ?? 0
