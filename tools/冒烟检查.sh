@@ -413,10 +413,12 @@ if grep -Fq "def magpie_auth_all" 领积分.py && \
    grep -Fq 'f"codebuddy-{acct}"' 领积分.py && \
    grep -Fq 'f"lobsterai-{acct}"' 领积分.py && \
    grep -Fq 'f"raccoon-{acct}"' 领积分.py && \
+   grep -Fq 'f"trae-{acct}"' 领积分.py && \
    grep -Fq "workbuddy-checkin-{acct + '-' if acct else ''}" 领积分.py && \
    grep -Fq "lobsterai-{acct + '-' if acct else ''}" 领积分.py && \
-   grep -Fq "raccoon-{acct + '-' if acct else ''}" 领积分.py; then
-  ok "LobsterAI / WorkBuddy / 小浣熊多账号各签一次各出一行（grant_id 带账号，不互相顶掉）"
+   grep -Fq "raccoon-{acct + '-' if acct else ''}" 领积分.py && \
+   grep -Fq "trae-checkin-{acct + '-' if acct else ''}" 领积分.py; then
+  ok "LobsterAI / WorkBuddy / 小浣熊 / Trae 多账号各签一次各出一行（grant_id 带账号，不互相顶掉）"
 else
   bad "多账号枚举缺失，或台账 grant_id 没带账号——第二个账号的入账会被去重吞掉"
 fi
@@ -433,15 +435,17 @@ else
   bad "WorkBuddy 仍在自己续期，或没走 Magpie 凭据——refresh token 一次性，会把 Magpie 踢下线"
 fi
 
-# ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> 归到各自家族，
-#    今日实领与消耗行按账号分开算（照 Qoder 多账号的写法）
+# ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> 归到各自家族，
+#    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组）
 if grep -Fq 'for base in ["zcode", "qoder", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
-   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon"]' Sources/main.swift && \
+   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]' Sources/main.swift && \
+   grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
+   grep -Fq 'final class FamilyRow' Sources/main.swift && \
    grep -Fq 'multiAccounts[service' Sources/main.swift && \
    grep -Fq 'MULTI_ACCOUNT_SERVICES.contains(svc)' Sources/main.swift; then
-  ok "菜单栏按账号分行（今日实领与消耗各算各的）"
+  ok "菜单栏按账号分行，多账号家收进子菜单（今日实领与消耗各算各的）"
 else
-  bad "菜单栏没认多账号家族——两行会显示同一份今日实领，消耗也会混成一个序列"
+  bad "菜单栏没认多账号家族，或没做「折叠分组」——两行会显示同一份今日实领，消耗也会混成一个序列"
 fi
 
 # ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，

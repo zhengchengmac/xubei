@@ -1331,170 +1331,132 @@ def qoder_round_after_waking_app():
 
 # ---------------------------------------------------------------- Trae CN
 APP_BASE = HOME / "Library" / "Application Support"
-TRAE_DIRS = ["Trae CN", "TRAE SOLO CN"]
-TRAE_AUTH_KEY = "iCubeAuthInfo://icube.cloudide"
+# 登录与令牌刷新由 Magpie 的 trae 插件独占，续杯只读 plugin-auth.json 里的 access token
+# （请求照官方客户端：Cloud-IDE-JWT + x-device-id），绝不登录、不刷新、不写回。
 TRAE_API = "https://api.trae.cn/trae/api/v2/ug/checkin_credits"
 TRAE_USAGE_API = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"
-# 逆向自官方客户端的 iCube 登录态加密常量
-URE = bytes([82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
-             124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
-             84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78, 8,
-             46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37])
-DRE = bytes([31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
-             96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
-             160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
-             23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125])
 
 
-def trae_token():
-    """从任一 Trae 客户端的本地登录态里解出可用 token。"""
-    for name in TRAE_DIRS:
-        sf = APP_BASE / name / "User" / "globalStorage" / "storage.json"
-        if not sf.exists():
-            continue
-        try:
-            enc = json.loads(sf.read_text(encoding="utf-8")).get(TRAE_AUTH_KEY)
-            if not enc:
-                log(f"[Trae] {name} 无登录态")
-                continue
-            t = base64.b64decode(enc)
-            key = t[6:38]
-            h = hashlib.sha512(hashlib.sha512(key).digest()
-                               + bytes(a ^ b for a, b in zip(URE, DRE))).digest()
-            plain = unpad(AES.new(h[:16], AES.MODE_CBC, h[16:32])
-                          .decrypt(t[38:]), AES.block_size)
-            auth = json.loads(plain[64:].decode("utf-8"))
-            if auth.get("token"):
-                return name, auth
-        except Exception as e:
-            log(f"[Trae] {name} 登录态解析失败: {e}")
-    return None, None
+def _trae_label(rec):
+    return str(rec.get("accountId") or "").strip() or "Trae"
 
 
-def trae_device_id():
-    for name in TRAE_DIRS:
-        d = APP_BASE / name
-        p = d / "ahanet" / "tt_net_config.config"
-        if p.exists():
-            import re
-            m = re.search(r"device_id&#\*(\d+)", p.read_text(errors="ignore"))
-            if m:
-                return m.group(1)
-        m = d / "machineid"
-        if m.exists() and m.read_text().strip():
-            return m.read_text().strip()
-    return ""
+def _trae_ids(rec, primary):
+    """(盘查行 key, 台账账号标识, 行名)。主账号保持原来的 key 和台账口径，多出来的账号各带自己的标识。"""
+    label = _trae_label(rec)
+    acct = "" if primary else magpie_account_id(rec)
+    return ("trae" if primary else f"trae-{acct}"), acct, (f"Trae CN（{label}）" if label else "Trae CN")
 
 
-def trae_api(url, token, region, device_id, payload=None):
-    headers = {"Authorization": f"Cloud-IDE-JWT {token}", "Content-Type": "application/json",
-               "x-device-id": device_id}
-    if region:
-        headers["X-User-Region"] = region
+def _trae_api(rec, url, payload=None):
+    headers = {"Authorization": f"Cloud-IDE-JWT {rec['access']}",
+               "Content-Type": "application/json",
+               "x-device-id": str(rec.get("deviceId") or "")}
     _, _, body = http(url, method="POST", headers=headers,
                       body={"req_source": 1} if payload is None else payload)
-    return body.get("data", body) if isinstance(body, dict) and "data" in body else body
+    if not isinstance(body, dict):
+        raise RuntimeError("Trae 接口返回不是 JSON")
+    return body.get("data", body) if "data" in body else body
 
 
-def trae_usage(auth, device_id):
+def _trae_usage(rec):
     """账户总余额（含每月登录赠送、签到奖励等所有还在账上的分）。
     签到接口的 credits 只是「签到那一份额外」，不代表账户余额——
     2026-11-24 使用者反馈菜单显示 100、实际应该是四千左右，才找到这个接口。"""
-    st = trae_api(TRAE_USAGE_API, auth["token"],
-                  (auth.get("userRegion") or {}).get("region"), device_id,
-                  {"require_usage": True, "req_source": 1})
+    st = _trae_api(rec, TRAE_USAGE_API, {"require_usage": True, "req_source": 1})
     return st if isinstance(st, dict) else {}
 
 
-def trae_inventory(st, usage=None):
+def _trae_inventory(key, name, acct, rec, st, usage=None):
     extra = st.get("credits") or 0
     bal = (usage or {}).get("total_balance")
     summary = (usage or {}).get("usage_summary") or {}
     if isinstance(bal, (int, float)):
-        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
+        inventory_add(key, name, "/Applications/Trae CN.app",
                       unit="分", total=summary.get("total_amount") or bal,
                       remaining=bal, used=summary.get("consumed_amount"),
                       quota_known=False, expires="接口未提供有效期",
                       note=f"账户总余额（含每月赠送和签到那份额外 {extra} 分）")
         # combined=true = 合计口径：App 只跟同口径快照比日均，别拿旧的「签到那份额外」
         # 当起点，否则 100 → 4068 会被算成"余额变多"，日均那行永远出不来
-        LEDGER_LINES.append(_balance_line("Trae", credits=bal, combined=True))
+        line = _balance_line("Trae", credits=bal, combined=True)
+        if acct:
+            line["account"], line["account_name"] = acct, _trae_label(rec)
+        LEDGER_LINES.append(line)
         return
     # 总额度接口失败：这一轮只报签到那份，不写余额快照，免得把台账口径搅乱
-    inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
+    inventory_add(key, name, "/Applications/Trae CN.app",
                   unit="分", total=extra, remaining=extra, purchased=0,
                   gifted=extra, used=0, quota_known=False,
                   expires="接口未提供有效期",
                   note=f"只读到签到那份额外 {st.get('extra_credits', 0)}，总额度接口没返回")
 
 
-def inventory_trae():
-    """给菜单栏实时刷新用：只读余额，不签到。"""
+def _inventory_trae_one(rec, primary=True):
+    """一个账号的盘查行：只读余额，不签到。"""
+    key, acct, name = _trae_ids(rec, primary)
     try:
-        name, auth = trae_token()
-        if not auth:
-            raise RuntimeError("没有可用登录态")
-        dev = trae_device_id()
-        st = trae_api(f"{TRAE_API}/status", auth["token"],
-                      (auth.get("userRegion") or {}).get("region"), dev)
-        usage = {}
-        try:
-            usage = trae_usage(auth, dev)
-        except Exception as e:
-            log(f"[Trae] 总余额接口读不到（签到接口正常）: {e}")
-        trae_inventory(st, usage)
-    except Exception as e:
-        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app", note=f"读不到（{e}）")
-
-
-def collect_trae():
-    """Trae 每日签到，返回 {name, state, detail}。"""
-    name, auth = trae_token()
-    if not auth:
-        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app",
-                      note="余额读不到（没有可用登录态，打开一次 Trae）")
-        return {"name": "Trae", "state": "error", "detail": "没有可用登录态，打开一次 Trae 登录"}
-    dev = trae_device_id()
-    region = (auth.get("userRegion") or {}).get("region")
-    tok = auth["token"]
-
-    def call(path):
-        return trae_api(f"{TRAE_API}/{path}", tok, region, dev)
-
-    try:
-        st = call("status")
-    except Exception as e:
-        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app", note=f"网络错误({e})")
-        return {"name": "Trae", "state": "error", "detail": f"网络错误({e})"}
+        st = _trae_api(rec, f"{TRAE_API}/status")
+    except RuntimeError as e:
+        inventory_add(key, name, "/Applications/Trae CN.app", note=f"读不到（{e}）")
+        return
     usage = {}
     try:
-        usage = trae_usage(auth, dev)
+        usage = _trae_usage(rec)
     except Exception as e:
         log(f"[Trae] 总余额接口读不到（签到接口正常）: {e}")
-    trae_inventory(st, usage)   # 快照在盘查函数里记
+    _trae_inventory(key, name, acct, rec, st, usage)
+
+
+def inventory_trae():
+    """给菜单栏实时刷新用：Magpie 里每个 Trae 账号各一行，只读余额，不签到。"""
+    try:
+        recs = magpie_auth_all("trae-cn")
+    except RuntimeError as e:
+        inventory_add("trae", "Trae CN", "/Applications/Trae CN.app", note=f"读不到（{e}）")
+        return
+    for i, rec in enumerate(recs):
+        _inventory_trae_one(rec, primary=(i == 0))
+
+
+def _collect_trae_one(rec, primary=True):
+    """一个账号的每日签到，返回 {name, state, detail}。"""
+    label = _trae_label(rec)
+    key, acct, name = _trae_ids(rec, primary)
+    try:
+        st = _trae_api(rec, f"{TRAE_API}/status")
+    except RuntimeError as e:
+        inventory_add(key, name, "/Applications/Trae CN.app", note=f"网络错误({e})")
+        return {"name": label, "state": "error", "detail": f"网络错误({e})"}
+    usage = {}
+    try:
+        usage = _trae_usage(rec)
+    except Exception as e:
+        log(f"[Trae] 总余额接口读不到（签到接口正常）: {e}")
+    _trae_inventory(key, name, acct, rec, st, usage)   # 快照在盘查函数里记
     before = st.get("credits") or 0
 
     if st.get("checked_in"):
-        log(f"[Trae] {name} 今日已签到，积分 {st.get('credits')}")
-        return {"name": "Trae", "state": "already", "detail": f"今日已签到（{st.get('credits')} 分）"}
+        log(f"[Trae] {label} 今日已签到，积分 {st.get('credits')}")
+        return {"name": label, "state": "already", "detail": f"今日已签到（{st.get('credits')} 分）"}
     if not st.get("enable"):
         if st.get("code") == 1001:
-            return {"name": "Trae", "state": "error", "detail": "登录态过期，打开一次 Trae 重新登录"}
-        return {"name": "Trae", "state": "none", "detail": "签到不可用"}
+            return {"name": label, "state": "error", "detail": "登录已过期，等 Magpie 刷新或重登"}
+        return {"name": label, "state": "none", "detail": "签到不可用"}
     try:
-        claim = call("claim")
+        claim = _trae_api(rec, f"{TRAE_API}/claim")
     except Exception as e:
-        return {"name": "Trae", "state": "error", "detail": f"领取失败({e})"}
+        return {"name": label, "state": "error", "detail": f"领取失败({e})"}
     if claim.get("code") != 0:
-        return {"name": "Trae", "state": "error",
+        return {"name": label, "state": "error",
                 "detail": f"领取失败：{claim.get('message') or str(claim)[:100]}"}
     try:
-        st2 = call("status")
+        st2 = _trae_api(rec, f"{TRAE_API}/status")
         try:
-            usage2 = trae_usage(auth, dev)
+            usage2 = _trae_usage(rec)
         except Exception:
             usage2 = {}
-        trae_inventory(st2, usage2)   # 领完重读，快照在盘查函数里记新值
+        _trae_inventory(key, name, acct, rec, st2, usage2)   # 领完重读，快照在盘查函数里记新值
         after = st2.get("credits")
     except Exception:
         after = "?"
@@ -1513,13 +1475,25 @@ def collect_trae():
         if n > 0:
             got = int(n)
             break
-    LEDGER_LINES.append({"type": "grant", "service": "Trae",
-                         "grant_id": f"trae-checkin-{datetime.now():%Y-%m-%d}",
-                         "amount": got,
-                         "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"})
-    log(f"[Trae] {name} 签到成功，积分 {after}（本轮记 {got} 分进台账）")
-    return {"name": "Trae", "state": "claimed",
+    gid = f"trae-checkin-{acct + '-' if acct else ''}{datetime.now():%Y-%m-%d}"
+    line = {"type": "grant", "service": "Trae", "grant_id": gid, "amount": got,
+            "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
+    if acct:
+        line["account"], line["account_name"] = acct, label
+    LEDGER_LINES.append(line)
+    log(f"[Trae] {label} 签到成功，积分 {after}（本轮记 {got} 分进台账）")
+    return {"name": label, "state": "claimed",
             "detail": f"签到成功（+{got} 分，余额 {after}）" if got else f"签到成功（余额 {after}）"}
+
+
+def collect_trae():
+    """Magpie 里每个 Trae 账号各签一次，汇总成一条 {name, state, detail}。"""
+    try:
+        recs = magpie_auth_all("trae-cn")
+    except RuntimeError as e:
+        return {"name": "Trae", "state": "error", "detail": str(e)}
+    return _merge_account_items("Trae", [_collect_trae_one(rec, primary=(i == 0))
+                                         for i, rec in enumerate(recs)])
 
 
 # ---------------------------------------------------------------- MiniMax Code
@@ -4907,7 +4881,7 @@ def scan_free_models():
 
 LEDGER_NAMES = {"qoder": "Qoder", "trae": "Trae", "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                 "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao", "marvis": "Marvis",
-                "lobsterai": "LobsterAI"}
+                "raccoon": "Raccoon", "lobsterai": "LobsterAI"}
 
 
 def _merge_last_numbers(new, old):
@@ -5064,7 +5038,7 @@ def write_inventory(campaigns=None, free_models=None):
         # 多账号行（lobsterai-<账号> / codebuddy-<账号>）只算自己那本账；家族本体行要把
         # 其它账号的入账减掉，剩下的才是它自己的（历史老行没带 account，本来就是它的）
         acct = ""
-        if not svc and key.split("-", 1)[0] in ("lobsterai", "codebuddy", "raccoon") and "-" in key:
+        if not svc and key.split("-", 1)[0] in ("lobsterai", "codebuddy", "raccoon", "trae") and "-" in key:
             acct = key.split("-", 1)[1]
             svc = LEDGER_NAMES[key.split("-", 1)[0]]
         if row["claimed"] is None and svc:
@@ -5072,7 +5046,7 @@ def write_inventory(campaigns=None, free_models=None):
                 total = granted_by_acct.get((svc, uid8))
             elif acct:
                 total = granted_by_acct.get((svc, acct))
-            elif svc in ("LobsterAI", "CodeBuddy", "Raccoon"):
+            elif svc in ("LobsterAI", "CodeBuddy", "Raccoon", "Trae"):
                 total = granted.get(svc, 0) - sum(v for (s, a), v in granted_by_acct.items()
                                                    if s == svc and a)
             else:

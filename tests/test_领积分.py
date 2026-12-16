@@ -257,3 +257,22 @@ def test_raccoon_grant_and_rows_are_per_account(isolated, monkeypatch):
     assert [r["remaining"] for r in mod.INVENTORY] == [400, 600]
     bal = [l for l in mod.LEDGER_LINES if l["type"] == "balance"]
     assert [l.get("account") for l in bal] == [None, mod.magpie_account_id(rec2)]
+
+
+def test_trae_rows_are_per_account(isolated, monkeypatch):
+    """Trae 两个账号：盘查各出一行，主账号保持原 key，第二个账号带账号标识。"""
+    rec1 = {"access": "t1", "uid": "u1", "accountId": "Eric", "deviceId": "111111111111111"}
+    rec2 = {"access": "t2", "uid": "u2", "accountId": "用户615131", "deviceId": "222222222222222"}
+    fake_magpie_auth(isolated, monkeypatch, {"trae-cn": rec1, "trae-cn#zz": rec2})
+
+    def fake_api(rec, url, payload=None):
+        if url.endswith("/status"):
+            return {"checked_in": True, "code": 0, "credits": 50, "enable": True}
+        return {"total_balance": 500.0, "usage_summary": {"total_amount": 1000.0, "consumed_amount": 500.0}}
+
+    monkeypatch.setattr(mod, "_trae_api", fake_api)
+    mod.inventory_trae()
+    assert [r["key"] for r in mod.INVENTORY] == ["trae", f"trae-{mod.magpie_account_id(rec2)}"]
+    assert [r["name"] for r in mod.INVENTORY] == ["Trae CN（Eric）", "Trae CN（用户615131）"]
+    bal = [l for l in mod.LEDGER_LINES if l["type"] == "balance"]
+    assert [l.get("account") for l in bal] == [None, mod.magpie_account_id(rec2)]

@@ -780,7 +780,21 @@ func appFamily(_ key: String) -> (String, Int) {
 }
 
 /// 一家多个账号的家：盘查行 key 是「家族-账号」，今日实领和消耗行按账号各算各的。
-let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon"]
+let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]
+
+/// 盘查里可能一家几个账号分多行的家族（家族本体 key）：有两行以上就收进一个子菜单。
+let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]
+
+/// 家族父行的显示名：取该家第一行的名字，去掉「（账号）」后缀。
+func familyName(_ base: String, apps: [InvApp]) -> String {
+    if let a = apps.first(where: { appFamily($0.key).0 == base }) {
+        if let r = a.name.firstIndex(of: "（") {
+            return String(a.name[..<r])
+        }
+        return a.name
+    }
+    return base
+}
 
 /// 台账里的 service 名是历史键，改了就切断趋势，所以只在显示时映射成现在的 App 名。
 /// CodeBuddy CN 2026-11-25 已卸载，签到改由 WorkBuddy 提供（同一账号同一套分）。
@@ -1278,6 +1292,45 @@ final class ProgressBarView: NSView {
     }
 }
 
+/// 多账号家族的父行：家名 + 「n 个账号」+ 最紧张账号的剩余，点开子菜单看各账号。
+final class FamilyRow: NSView {
+    private let valueLabel: NSTextField
+
+    init(name: String, count: Int, value: String, width: CGFloat) {
+        let label = NSTextField(labelWithString: name)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: 150, height: 18)
+
+        let countLabel = NSTextField(labelWithString: "\(count) 个账号 ▸")
+        countLabel.font = .systemFont(ofSize: 11)
+        countLabel.textColor = .secondaryLabelColor
+        countLabel.frame = NSRect(x: GRID_TEXT_X + 152, y: 27, width: 84, height: 15)
+
+        let val = NSTextField(labelWithString: value)
+        val.font = .systemFont(ofSize: 12, weight: .medium)
+        val.alignment = .right
+        val.frame = NSRect(x: width - 190, y: 25, width: 174, height: 18)
+
+        let sub = NSTextField(labelWithString: "点开看各账号")
+        sub.font = .systemFont(ofSize: 11)
+        sub.textColor = .tertiaryLabelColor
+        sub.frame = NSRect(x: GRID_TEXT_X, y: 5, width: 200, height: 14)
+
+        self.valueLabel = val
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+        addSubview(label)
+        addSubview(countLabel)
+        addSubview(val)
+        addSubview(sub)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(value: String) {
+        valueLabel.stringValue = value
+    }
+}
+
 /// 一家软件一行：图标 + 名称 + 剩余/总量 + 渐变细进度条（蓝=买的 绿=送的 灰=已用）
 final class AppBarRow: NSView {
     private var app: InvApp
@@ -1693,6 +1746,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var subText = ""
     var detailLines: [String] = []
     var rowViews: [String: AppBarRow] = [:]   // 主区/折叠区建出来的行，菜单开着时原地更新数值
+    var familyViews: [String: FamilyRow] = [:]  // 多账号家族的父行，跟着刷新「剩 X」
     var headerRow: HeaderRow?
     var activeKey: String?
     var activePath: String?
@@ -2148,6 +2202,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let expiryByKey = expiriesByKey(upcomingExpiries(ledger, now: now))
             for a in act { rowViews[a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
             for a in dead { rowViews["dead:" + a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
+            // 多账号家的父行「剩 X」跟着刷新
+            for base in GROUPED_FAMILIES {
+                let sibs = act.filter { appFamily($0.key).0 == base }
+                if sibs.count > 1, let fv = familyViews[base], let m = sibs.compactMap({ $0.remaining }).min() {
+                    fv.update(value: "剩 \(fmtAmount(m)) \(sibs.first?.unit ?? "")")
+                }
+            }
         }
         let freshList = freshCampaigns(campaigns, now: now)
         notifyNewCampaigns(freshList)
@@ -2211,6 +2272,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let status, let menu = status.menu else { return }
         menu.removeAllItems()
         rowViews.removeAll()
+        familyViews.removeAll()
         headerRow = nil
         let inv = preloadedInv ?? loadInventory()
         let ledger = preloadedLedger ?? loadLedger()
@@ -2246,7 +2308,41 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             section.title = "额度"
             section.view = SectionRow(title: "额度", legend: true, width: rowW)
             menu.addItem(section)
+            var groupedKeys: Set<String> = []
             for a in activeApps {
+                if groupedKeys.contains(a.key) { continue }
+                let base = appFamily(a.key).0
+                if GROUPED_FAMILIES.contains(base) {
+                    let sibs = activeApps.filter { appFamily($0.key).0 == base }
+                    if sibs.count > 1 {
+                        // 多账号的家收成一个父行 + 子菜单，父行显示最紧张账号的剩余
+                        let fname = familyName(base, apps: activeApps)
+                        let vals = sibs.compactMap { $0.remaining }
+                        let unit = sibs.first?.unit ?? ""
+                        let value = vals.isEmpty ? "" : "剩 \(fmtAmount(vals.min()!)) \(unit)"
+                        let parent = NSMenuItem()
+                        parent.title = fname
+                        let familyRow = FamilyRow(name: fname, count: sibs.count, value: value, width: rowW)
+                        familyViews[base] = familyRow
+                        parent.view = familyRow
+                        let sub = NSMenu(title: fname)
+                        sub.autoenablesItems = false
+                        for s in sibs {
+                            let (rowApp, tip) = menuRow(s, byKey: expiryByKey, now: now, apps: apps)
+                            let item = NSMenuItem()
+                            item.title = s.name
+                            let row = AppBarRow(app: rowApp, width: rowW)
+                            rowViews[s.key] = row
+                            item.view = row
+                            item.toolTip = tip
+                            sub.addItem(item)
+                        }
+                        parent.submenu = sub
+                        menu.addItem(parent)
+                        groupedKeys.formUnion(sibs.map { $0.key })
+                        continue
+                    }
+                }
                 let (rowApp, tip) = menuRow(a, byKey: expiryByKey, now: now, apps: apps)
                 let item = NSMenuItem()
                 item.title = a.name         // 自定义视图没有可读标题，补上给辅助功能和自检树
