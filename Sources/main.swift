@@ -777,7 +777,7 @@ let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "ma
 /// 以及多账号的 codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号>。
 /// 返回 (家族, 家族内序号)，非数字后缀排在家族末尾（9），家族本体是 -1。
 func appFamily(_ key: String) -> (String, Int) {
-    for base in ["zcode", "qoder", "codebuddy", "lobsterai", "raccoon"] {
+    for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon"] {
         if key == base { return (base, -1) }
         if key.hasPrefix(base + "-") {
             return (base, Int(key.dropFirst(base.count + 1)) ?? 9)
@@ -1342,41 +1342,47 @@ func barFractions(_ app: InvApp, dead: Bool) -> [(Double, NSColor, NSColor)] {
     return []
 }
 
-/// 多账号家的合计进度条：余额/总量/买送分池都按各账号求和，口径与单行一致。
-func familyFractions(_ sibs: [InvApp]) -> [(Double, NSColor, NSColor)] {
-    let remaining = sibs.compactMap { $0.remaining }.reduce(0, +)
+/// 多账号家的合计口径：余额/总量/买送分池都按各账号求和（数值列与进度条都用它）。
+func familyAggregate(_ sibs: [InvApp]) -> InvApp {
+    let rems = sibs.compactMap { $0.remaining }
     let tots = sibs.map { $0.basis ?? $0.total }
     let total = tots.allSatisfy { $0 != nil } ? tots.compactMap { $0 }.reduce(0, +) : nil
     let purchased = sibs.reduce(0.0) { $0 + ($1.purchased ?? 0) }
     let gifted = sibs.reduce(0.0) { $0 + ($1.gifted ?? 0) }
     let pr = sibs.reduce(0.0) { $0 + ($1.purchased_remaining ?? min($1.purchased ?? 0, $1.remaining ?? 0)) }
     let gr = sibs.reduce(0.0) { $0 + ($1.gifted_remaining ?? max(($1.remaining ?? 0) - ($1.purchased ?? 0), 0)) }
-    var agg = InvApp(key: "family", name: "", app: nil, unit: "", total: total,
-                     remaining: remaining > 0 ? remaining : nil,
+    var agg = InvApp(key: "family", name: "", app: sibs.first?.app, unit: sibs.first?.unit ?? "",
+                     total: total, remaining: rems.isEmpty ? nil : rems.reduce(0, +),
                      purchased: purchased, gifted: gifted, used: nil,
-                     quota_known: false, expires: nil, expires_days: nil, note: nil)
+                     quota_known: total != nil, expires: nil, expires_days: nil, note: nil)
     agg.purchased_remaining = pr
     agg.gifted_remaining = gr
-    return barFractions(agg, dead: false)
+    return agg
 }
 
-/// 多账号家族的父行：图标 + 家名 … 剩 X 分  n 账号 ▸ + 合计进度条，点开子菜单看各账号。
+/// 行名里的账号部分：「WorkBuddy（Eric Liu）」→「Eric Liu」，没有括号就原样。
+func accountLabel(_ name: String) -> String {
+    if let l = name.firstIndex(of: "（"), let r = name.lastIndex(of: "）"), l < r {
+        return String(name[name.index(after: l)..<r])
+    }
+    return name
+}
+
+/// 多账号家族的父行：长得和普通行一样（图标 + 家名 + 合计数值 / 第二行账号名单 / 进度条），数值是合计口径。
 final class FamilyRow: NSView {
     private let valueLabel: NSTextField
 
-    init(name: String, count: Int, value: String, iconPath: String?,
+    init(name: String, value: NSAttributedString, accounts: String, iconPath: String?,
          fractions: [(Double, NSColor, NSColor)], width: CGFloat) {
         let barW = width - GRID_TEXT_X - GRID_RIGHT
-        let val = NSTextField(labelWithString: value)
-        val.font = .systemFont(ofSize: 12, weight: .medium)
-        val.alignment = .right
-        val.frame = NSRect(x: width - GRID_RIGHT - 200, y: 25, width: 122, height: 18)
+        // 名称列宽和普通行同一套算式，数值列才能跟别的行对齐
+        let valueW = ceil(value.size().width)
+        let nameW = min(NAME_COL_W, max(120, barW - valueW - 6))
 
-        let countLabel = NSTextField(labelWithString: "\(count) 账号 ▸")
-        countLabel.font = .systemFont(ofSize: 11)
-        countLabel.textColor = .secondaryLabelColor
-        countLabel.alignment = .right
-        countLabel.frame = NSRect(x: width - GRID_RIGHT - 72, y: 27, width: 72, height: 14)
+        let val = NSTextField(labelWithAttributedString: value)
+        val.alignment = .right
+        val.lineBreakMode = .byClipping
+        val.frame = NSRect(x: GRID_TEXT_X + nameW, y: 25, width: barW - nameW, height: 18)
 
         self.valueLabel = val
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 46))
@@ -1388,10 +1394,17 @@ final class FamilyRow: NSView {
         }
         let label = NSTextField(labelWithString: name)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: 170, height: 18)
+        label.lineBreakMode = .byTruncatingTail
+        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: nameW, height: 18)
         addSubview(label)
         addSubview(val)
-        addSubview(countLabel)
+
+        let sub = NSTextField(labelWithString: accounts)
+        sub.font = .systemFont(ofSize: 10.5)
+        sub.textColor = .secondaryLabelColor
+        sub.lineBreakMode = .byTruncatingTail
+        sub.frame = NSRect(x: GRID_TEXT_X, y: 11, width: barW, height: 12)
+        addSubview(sub)
 
         let bar = ProgressBarView(frame: NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 5),
                                   segments: fractions)
@@ -1400,8 +1413,8 @@ final class FamilyRow: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(value: String) {
-        valueLabel.stringValue = value
+    func update(value: NSAttributedString) {
+        valueLabel.attributedStringValue = value
     }
 }
 
@@ -2255,11 +2268,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let expiryByKey = expiriesByKey(upcomingExpiries(ledger, now: now))
             for a in act { rowViews[a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
             for a in dead { rowViews["dead:" + a.key]?.update(menuRow(a, byKey: expiryByKey, now: now, apps: apps).app) }
-            // 多账号家的父行「剩 X」跟着刷新
+            // 多账号家的父行（合计数值）跟着刷新
             for base in GROUPED_FAMILIES {
                 let sibs = act.filter { appFamily($0.key).0 == base }
-                if sibs.count > 1, let fv = familyViews[base], let m = sibs.compactMap({ $0.remaining }).min() {
-                    fv.update(value: "剩 \(fmtAmount(m)) \(sibs.first?.unit ?? "")")
+                if sibs.count > 1, let fv = familyViews[base] {
+                    fv.update(value: AppBarRow.valueText(familyAggregate(sibs)))
                 }
             }
         }
@@ -2368,16 +2381,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if GROUPED_FAMILIES.contains(base) {
                     let sibs = activeApps.filter { appFamily($0.key).0 == base }
                     if sibs.count > 1 {
-                        // 多账号的家收成一个父行 + 子菜单，父行显示最紧张账号的剩余
+                        // 多账号的家收成一个父行 + 子菜单，父行按合计口径显示（数值、进度条都跟普通行同款）
                         let fname = familyName(base, apps: activeApps)
-                        let vals = sibs.compactMap { $0.remaining }
-                        let unit = sibs.first?.unit ?? ""
-                        let value = vals.isEmpty ? "" : "剩 \(fmtAmount(vals.min()!)) \(unit)"
+                        let agg = familyAggregate(sibs)
+                        let accounts = "\(sibs.count) 个账号 ▸ · "
+                            + sibs.map { accountLabel($0.name) }.joined(separator: " · ")
                         let parent = NSMenuItem()
                         parent.title = fname
-                        let familyRow = FamilyRow(name: fname, count: sibs.count, value: value,
-                                                  iconPath: sibs.first?.app,
-                                                  fractions: familyFractions(sibs), width: rowW)
+                        let familyRow = FamilyRow(name: fname, value: AppBarRow.valueText(agg),
+                                                  accounts: accounts, iconPath: sibs.first?.app,
+                                                  fractions: barFractions(agg, dead: false), width: rowW)
                         familyViews[base] = familyRow
                         parent.view = familyRow
                         let sub = NSMenu(title: fname)

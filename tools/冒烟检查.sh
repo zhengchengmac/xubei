@@ -437,10 +437,11 @@ fi
 
 # ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> 归到各自家族，
 #    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组）
-if grep -Fq 'for base in ["zcode", "qoder", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
+if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
    grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]' Sources/main.swift && \
    grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
    grep -Fq 'let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",' Sources/main.swift && \
+   grep -Fq 'func familyAggregate' Sources/main.swift && \
    grep -Fq 'final class FamilyRow' Sources/main.swift && \
    grep -Fq 'multiAccounts[service' Sources/main.swift && \
    grep -Fq 'MULTI_ACCOUNT_SERVICES.contains(svc)' Sources/main.swift; then
