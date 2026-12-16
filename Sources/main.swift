@@ -352,7 +352,14 @@ func appIcon(_ path: String, size: CGFloat = 18) -> NSImage? {
     let cacheKey = "\(path)|\(Int(size * 10))"
     if let cached = iconCache[cacheKey] { return cached }
     guard FileManager.default.fileExists(atPath: path) else { return nil }
-    let source = NSWorkspace.shared.icon(forFile: path)
+    // 非 App 路径（存进仓库的服务图标 png/icns）：直接读图片内容，别拿「文件图标」充数
+    let source: NSImage
+    if path.hasSuffix(".png") || path.hasSuffix(".tiff") || path.hasSuffix(".icns") {
+        guard let img = NSImage(contentsOfFile: path) else { return nil }
+        source = img
+    } else {
+        source = NSWorkspace.shared.icon(forFile: path)
+    }
     let points = NSSize(width: size, height: size)
     // 必须画成真实位图：延迟绘制的 NSImage 菜单项可能拿不到像素，图标就不显示
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size * 2),
@@ -1307,36 +1314,88 @@ final class ProgressBarView: NSView {
     }
 }
 
-/// 多账号家族的父行（方案 A 单行式）：图标 + 家名 … 剩 X 分  n 账号 ▸，点开子菜单看各账号。
+/// 进度条分段：蓝=买的、绿=送的、灰=已用（AppBarRow 与家族父行共用同一口径）。
+func barFractions(_ app: InvApp, dead: Bool) -> [(Double, NSColor, NSColor)] {
+    if dead { return [] }
+    if let rawTotal = app.basis ?? app.total, rawTotal > 0 {
+        let total = rawTotal
+        let remaining = min(app.remaining ?? 0, total)
+        let purchasedRemaining: Double
+        let giftedRemaining: Double
+        if let pr = app.purchased_remaining, let gr = app.gifted_remaining {
+            purchasedRemaining = min(pr, remaining)
+            giftedRemaining = max(min(gr, remaining - purchasedRemaining), 0)
+        } else {
+            purchasedRemaining = min(app.purchased ?? 0, remaining)
+            giftedRemaining = max(remaining - purchasedRemaining, 0)
+        }
+        let used = max(total - remaining, 0)
+        return [
+            (purchasedRemaining / total, .systemBlue, .systemCyan),
+            (giftedRemaining / total, .systemGreen, .systemMint),
+            (used / total, .tertiaryLabelColor, .quaternaryLabelColor),
+        ]
+    }
+    if (app.remaining ?? 0) > 0 {
+        return [(1.0, .systemGreen, .systemMint)]
+    }
+    return []
+}
+
+/// 多账号家的合计进度条：余额/总量/买送分池都按各账号求和，口径与单行一致。
+func familyFractions(_ sibs: [InvApp]) -> [(Double, NSColor, NSColor)] {
+    let remaining = sibs.compactMap { $0.remaining }.reduce(0, +)
+    let tots = sibs.map { $0.basis ?? $0.total }
+    let total = tots.allSatisfy { $0 != nil } ? tots.compactMap { $0 }.reduce(0, +) : nil
+    let purchased = sibs.reduce(0.0) { $0 + ($1.purchased ?? 0) }
+    let gifted = sibs.reduce(0.0) { $0 + ($1.gifted ?? 0) }
+    let pr = sibs.reduce(0.0) { $0 + ($1.purchased_remaining ?? min($1.purchased ?? 0, $1.remaining ?? 0)) }
+    let gr = sibs.reduce(0.0) { $0 + ($1.gifted_remaining ?? max(($1.remaining ?? 0) - ($1.purchased ?? 0), 0)) }
+    var agg = InvApp(key: "family", name: "", app: nil, unit: "", total: total,
+                     remaining: remaining > 0 ? remaining : nil,
+                     purchased: purchased, gifted: gifted, used: nil,
+                     quota_known: false, expires: nil, expires_days: nil, note: nil)
+    agg.purchased_remaining = pr
+    agg.gifted_remaining = gr
+    return barFractions(agg, dead: false)
+}
+
+/// 多账号家族的父行：图标 + 家名 … 剩 X 分  n 账号 ▸ + 合计进度条，点开子菜单看各账号。
 final class FamilyRow: NSView {
     private let valueLabel: NSTextField
 
-    init(name: String, count: Int, value: String, iconPath: String?, width: CGFloat) {
+    init(name: String, count: Int, value: String, iconPath: String?,
+         fractions: [(Double, NSColor, NSColor)], width: CGFloat) {
+        let barW = width - GRID_TEXT_X - GRID_RIGHT
         let val = NSTextField(labelWithString: value)
         val.font = .systemFont(ofSize: 12, weight: .medium)
         val.alignment = .right
-        val.frame = NSRect(x: width - GRID_RIGHT - 200, y: 6, width: 122, height: 17)
+        val.frame = NSRect(x: width - GRID_RIGHT - 200, y: 25, width: 122, height: 18)
 
         let countLabel = NSTextField(labelWithString: "\(count) 账号 ▸")
         countLabel.font = .systemFont(ofSize: 11)
         countLabel.textColor = .secondaryLabelColor
         countLabel.alignment = .right
-        countLabel.frame = NSRect(x: width - GRID_RIGHT - 72, y: 8, width: 72, height: 14)
+        countLabel.frame = NSRect(x: width - GRID_RIGHT - 72, y: 27, width: 72, height: 14)
 
         self.valueLabel = val
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 30))
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 46))
 
         if let path = iconPath, let icon = appIcon(path) {
-            let iv = NSImageView(frame: NSRect(x: GRID_ICON_X, y: 6, width: 18, height: 18))
+            let iv = NSImageView(frame: NSRect(x: GRID_ICON_X, y: 25, width: 18, height: 18))
             iv.image = icon
             addSubview(iv)
         }
         let label = NSTextField(labelWithString: name)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.frame = NSRect(x: GRID_TEXT_X, y: 6, width: 170, height: 17)
+        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: 170, height: 18)
         addSubview(label)
         addSubview(val)
         addSubview(countLabel)
+
+        let bar = ProgressBarView(frame: NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 5),
+                                  segments: fractions)
+        addSubview(bar)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1516,29 +1575,8 @@ final class AppBarRow: NSView {
         var fractions: [(Double, NSColor, NSColor)] = []
         if dead {
             fractions = []          // 过期/用完：不画额度段，别留一条满格灰条抢眼
-        } else if let rawTotal = app.basis ?? app.total, rawTotal > 0 {
-            let total = rawTotal
-            let remaining = min(app.remaining ?? 0, total)
-            let purchasedRemaining: Double
-            let giftedRemaining: Double
-            if let pr = app.purchased_remaining, let gr = app.gifted_remaining {
-                // 有分池余额就照实画（Qoder：套餐=买的蓝、加油包=送的绿），别拿总量反推——
-                // 反推会把「送的还剩 100、买的还剩 1612」整条画成蓝色
-                purchasedRemaining = min(pr, remaining)
-                giftedRemaining = max(min(gr, remaining - purchasedRemaining), 0)
-            } else {
-                purchasedRemaining = min(app.purchased ?? 0, remaining)
-                giftedRemaining = max(remaining - purchasedRemaining, 0)
-            }
-            let used = max(total - remaining, 0)
-            fractions = [
-                (purchasedRemaining / total, .systemBlue, .systemCyan),
-                (giftedRemaining / total, .systemGreen, .systemMint),
-                (used / total, .tertiaryLabelColor, .quaternaryLabelColor),
-            ]
-        } else if (app.remaining ?? 0) > 0 {
-            // 没有总量：有余额就画满格，余额为 0 就空着，别画成满格
-            fractions = [(1.0, .systemGreen, .systemMint)]
+        } else {
+            fractions = barFractions(app, dead: dead)
         }
         let bar = ProgressBarView(frame: NSRect(x: GRID_TEXT_X, y: 4, width: barW, height: 5),
                                   segments: fractions)
@@ -2338,7 +2376,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let parent = NSMenuItem()
                         parent.title = fname
                         let familyRow = FamilyRow(name: fname, count: sibs.count, value: value,
-                                                  iconPath: sibs.first?.app, width: rowW)
+                                                  iconPath: sibs.first?.app,
+                                                  fractions: familyFractions(sibs), width: rowW)
                         familyViews[base] = familyRow
                         parent.view = familyRow
                         let sub = NSMenu(title: fname)

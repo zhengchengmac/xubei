@@ -3171,15 +3171,16 @@ def inventory_msmoli():
     为什么续杯不代签：魔搭没有签到 API，Magpie 插件是靠每天调一次 login/info 冒充网页登录
     的副作用来领，插件 README 自己写明这违反魔搭用户协议、平台有权冻结权益或拉黑实名账号。
     所以代签开关留在 Magpie（Settings → Usage → Plugins → msmoli），续杯只如实显示余额与今日领取。"""
+    MSMOLI_ICON = str(BASE_DIR / "图标资源" / "msmoli.png")   # 魔搭没有桌面 App，用仓库里的官方图标
     try:
         rec = magpie_provider("msmoli")
     except Exception as e:
-        inventory_add("msmoli", "魔搭社区", "",
+        inventory_add("msmoli", "魔搭社区", MSMOLI_ICON,
                       quota_known=False, note=f"读不到（Magpie 没在运行：{e}）"[:120],
                       state_text="Magpie 没开")
         return
     if not rec:
-        inventory_add("msmoli", "魔搭社区", "",
+        inventory_add("msmoli", "魔搭社区", MSMOLI_ICON,
                       quota_known=False, note="读不到（Magpie 里还没登录魔搭社区）",
                       state_text="没登录")
         return
@@ -3219,13 +3220,13 @@ def inventory_msmoli():
             })
     bits.append("每日签到由 Magpie 领（续杯不代签）")
     if balance is not None:
-        inventory_add("msmoli", "魔搭社区", "",
+        inventory_add("msmoli", "魔搭社区", MSMOLI_ICON,
                       unit="魔粒", remaining=balance, quota_known=False,
                       expires=expires, expires_days=days,
                       note=" · ".join(bits))
         LEDGER_LINES.append(_balance_line("ModelScope", credits=balance))
     else:
-        inventory_add("msmoli", "魔搭社区", "",
+        inventory_add("msmoli", "魔搭社区", MSMOLI_ICON,
                       quota_known=False, state_text="读不到",
                       note="Magpie 没给出魔粒余额 · " + " · ".join(bits))
 
@@ -3234,6 +3235,7 @@ def inventory_msmoli():
 # 登录与令牌刷新由 Magpie 的 magpie-lobsterai-auth 独占（refresh token 一次性轮换），
 # 续杯只读 ~/.config/magpie/plugin-auth.json 里的 access token，绝不登录、不刷新、不写回。
 LOBSTERAI_SERVER_BASE = "https://lobsterai-server.youdao.com"
+LOBSTERAI_APP = "/Applications/LobsterAI.app"   # 本机装的龙虾桌面端，借它的图标
 LOBSTERAI_KEYFROM = "magpie"
 LOBSTERAI_CLIENT_VERSION = "2026.11.16"
 LOBSTERAI_CLIENT_CAPABILITIES = (
@@ -3442,7 +3444,7 @@ def _inventory_lobsterai_one(rec, entry, primary=True):
     """一个账号的额度行：entry 是 Magpie /v1/magpie/quotas 里这个账号那条，口径与 Magpie 卡片一致。"""
     key, acct, name = _lobsterai_ids(rec, primary)
     if not entry:
-        inventory_add(key, name, "", quota_known=False,
+        inventory_add(key, name, LOBSTERAI_APP, quota_known=False,
                       note="读不到（Magpie 没给出这个账号的额度）", state_text="读不到")
         return
     windows = [w for w in (entry.get("windows") or []) if isinstance(w, dict)]
@@ -3505,7 +3507,7 @@ def _inventory_lobsterai_one(rec, entry, primary=True):
         elif wdisp:
             bits.append(wdisp)
     if remaining is not None:
-        inventory_add(key, name, "",
+        inventory_add(key, name, LOBSTERAI_APP,
                       unit="分", total=total, remaining=remaining,
                       purchased=0 if total is not None else None,
                       gifted=total, used=used,
@@ -3516,7 +3518,7 @@ def _inventory_lobsterai_one(rec, entry, primary=True):
             line["account"], line["account_name"] = acct, magpie_account_label(rec)
         LEDGER_LINES.append(line)
     else:
-        inventory_add(key, name, "",
+        inventory_add(key, name, LOBSTERAI_APP,
                       quota_known=False, state_text="读不到",
                       note="Magpie 没给出 LobsterAI 余额 · " + " · ".join(bits))
 
@@ -3526,7 +3528,7 @@ def inventory_lobsterai():
     try:
         recs = magpie_auth_all("lobsterai")
     except RuntimeError as e:
-        inventory_add("lobsterai", "LobsterAI", "",
+        inventory_add("lobsterai", "LobsterAI", LOBSTERAI_APP,
                       quota_known=False, note=str(e), state_text="没登录")
         return
     try:
@@ -3534,7 +3536,7 @@ def inventory_lobsterai():
     except Exception as e:
         for i, rec in enumerate(recs):
             key, _, name = _lobsterai_ids(rec, i == 0)
-            inventory_add(key, name, "", quota_known=False,
+            inventory_add(key, name, LOBSTERAI_APP, quota_known=False,
                           note=f"读不到（Magpie 没在运行：{e}）"[:120], state_text="Magpie 没开")
         return
     for i, rec in enumerate(recs):
