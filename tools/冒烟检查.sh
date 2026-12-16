@@ -390,6 +390,19 @@ else
   bad "菜单栏闪烁开关缺失，或默认值不是「开」——升级会把闪烁悄悄关没"
 fi
 
+# ㉜ LobsterAI（有道龙虾）：只读 Magpie 已存凭据签到（rotating refresh token 绝不自己刷新），
+#    走 slot → context → check_in 链路，额度取 Magpie 同份，不编分母
+if grep -Fq "def collect_lobsterai" 领积分.py && \
+   grep -Fq "def inventory_lobsterai" 领积分.py && \
+   grep -Fq 'magpie_auth("lobsterai")' 领积分.py && \
+   grep -Fq 'items.append(collect_lobsterai())' 领积分.py && \
+   grep -Fq '"lobsterai": inventory_lobsterai' 领积分.py && \
+   grep -Fq '"LobsterAI": "lobsterai"' Sources/main.swift; then
+  ok "LobsterAI 签到与额度盘查接入（只读 Magpie 凭据，不刷新令牌）"
+else
+  bad "LobsterAI 签到或额度盘查接入缺失"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

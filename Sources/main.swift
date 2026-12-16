@@ -244,7 +244,7 @@ func isExpiringSoon(_ app: InvApp) -> Bool {
 /// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
 /// 现在写 expires_at 的家有 Qoder / MiniMax / CodeBuddy(WorkBuddy)，别家如实不带分数。
 let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy",
-                                           "ModelScope": "msmoli"]
+                                           "ModelScope": "msmoli", "LobsterAI": "lobsterai"]
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
     // 只收「分」：到期看板的小字写的是「N 分到期」，StepCode 的 credits 混进来会读成 2 亿「分」
@@ -557,7 +557,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
 
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode", "ModelScope"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode", "ModelScope", "LobsterAI"] {
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
         for group in snapshotGroups(svc) {
@@ -739,7 +739,7 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "msmoli", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "msmoli", "lobsterai", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint。
@@ -822,7 +822,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                         "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
                         "marvis": "Marvis", "raccoon": "Raccoon", "stepcode": "StepCode",
-                        "msmoli": "ModelScope"]
+                        "msmoli": "ModelScope", "lobsterai": "LobsterAI"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0
