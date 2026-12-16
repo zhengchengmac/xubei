@@ -440,6 +440,16 @@ else
   bad "菜单栏没认多账号家族——两行会显示同一份今日实领，消耗也会混成一个序列"
 fi
 
+# ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，
+#    加进去会让那一行虚高 15000 分；note 里要如实提一句
+if grep -Fq "def _wb_credit_packages" 领积分.py && \
+   grep -Fq 'p.get("CapacityUnit") in (None, "credits")' 领积分.py && \
+   grep -Fq '另有资源点' 领积分.py; then
+  ok "WorkBuddy 资源点不算进分（note 里如实提一句）"
+else
+  bad "WorkBuddy 把资源点当分加进余额了——那一行会虚高"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "冒烟通过：本仓库的 Python/Swift/安装脚本语法和关键文件都在"
   exit 0

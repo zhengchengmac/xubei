@@ -216,3 +216,18 @@ def test_workbuddy_already_signed_records_vendor_amount_not_a_gift_package(isola
     grant = next(l for l in mod.LEDGER_LINES if l["type"] == "grant")
     assert grant["amount"] == 100, "把赠送包当成了签到包"
     assert grant["expires_at"] == "2027-01-16 16:08:30"
+
+
+def test_workbuddy_resource_points_are_not_counted_as_credits(isolated, monkeypatch):
+    """资源点（point）是另一种单位：不能当分加进余额，note 里如实提一句。"""
+    fake_magpie_auth(isolated, monkeypatch, {"workbuddy": {"access": "w1", "uid": "u1", "accountId": "Eric Liu"}})
+    monkeypatch.setattr(mod, "workbuddy_call", lambda rec, path, body=None, method="POST", host=None: (
+        200, {"code": 0, "data": {"Response": {"Data": {"Accounts": [
+            {"CapacityUnit": "credits", "CapacitySize": 500, "CapacityRemain": 500,
+             "CycleCapacityRemain": 500, "CycleEndTime": "2026-12-31 23:59:59"},
+            {"CapacityUnit": "point", "CapacitySize": 15000, "CapacityRemain": 15000,
+             "CycleCapacityRemain": 15000, "CycleEndTime": "2026-12-31 23:59:59"}]}}}}))
+    mod.inventory_workbuddy()
+    row = mod.INVENTORY[0]
+    assert row["remaining"] == 500 and row["total"] == 500, "把资源点当成分加进去了"
+    assert "资源点 15000" in row["note"]

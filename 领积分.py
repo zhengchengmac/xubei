@@ -1879,15 +1879,23 @@ def _workbuddy_ids(rec, primary):
     return ("codebuddy" if primary else f"codebuddy-{acct}"), acct, (f"WorkBuddy（{label}）" if label else "WorkBuddy")
 
 
+def _wb_credit_packages(pkgs):
+    """只留单位是「分」的资源包。资源点（point）是另一种单位，不能当分加进去
+    （2026-12-16 实测：新账号名下有 15000 资源点包，加进去会让余额虚高 15000 分）。"""
+    return [p for p in pkgs if p.get("CapacityUnit") in (None, "credits")]
+
+
 def _inventory_workbuddy_one(rec, primary=False):
     """一个账号的盘查行 + 返回剩余积分合计（拿不到返回 None，给台账快照用）。"""
     key, acct, name = _workbuddy_ids(rec, primary)
     try:
-        pkgs = workbuddy_packages(rec)
+        all_pkgs = workbuddy_packages(rec)
     except RuntimeError as e:
         inventory_add(key, name, "/Applications/WorkBuddy.app",
                       note=f"读不到（{e}）", state_text=short_state(str(e)))
         return None
+    pkgs = _wb_credit_packages(all_pkgs)
+    points = sum(int(p.get("CapacityRemain") or 0) for p in all_pkgs if p.get("CapacityUnit") == "point")
     # 周期包（每月刷新的体验版 500 等）：本周期可用量在 CycleCapacityRemain，
     # CapacityRemain 是整包生命周期剩余——本周期已用光但整包还有余额时，
     # 拿 CapacityRemain 会虚报（2026-12-01 实测：500 的包 CapacityRemain=500、
@@ -1911,8 +1919,9 @@ def _inventory_workbuddy_one(rec, primary=False):
                   used=(total - remain if pkgs and total else None),
                   expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
                   expires_days=(_days_until(expires) if expires else None),
-                  note=f"Magpie 同一账号 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}" if pkgs
-                       else "名下没有积分资源包")
+                  note=(f"Magpie 同一账号 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}"
+                        if pkgs else "名下没有积分资源包")
+                       + (f"；另有资源点 {points}（另一种单位，不算进分）" if points else ""))
     line = _balance_line("CodeBuddy", credits=remain)
     if acct:
         line["account"], line["account_name"] = acct, magpie_account_label(rec)
@@ -2004,7 +2013,7 @@ def _workbuddy_today_credit(rec):
 def _workbuddy_package_end(rec, size):
     """今天新建、面值正好是这个数的资源包的周期结束时间（拿不到就空，不编）。"""
     try:
-        pkgs = workbuddy_packages(rec)
+        pkgs = _wb_credit_packages(workbuddy_packages(rec))
     except RuntimeError:
         return ""
     today = datetime.now().date()
@@ -2049,7 +2058,7 @@ def _collect_workbuddy_one(rec, primary=False):
                  "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
         # 签到返回里没有到期时间；刚发的包 CreateTime 是现在，拿它的 CycleEndTime 记账
         try:
-            fresh = [p for p in workbuddy_packages(rec)
+            fresh = [p for p in _wb_credit_packages(workbuddy_packages(rec))
                      if (p.get("CreateTime") or 0) >= (time.time() - 180) * 1000]
             if fresh and fresh[0].get("CycleEndTime"):
                 grant["expires_at"] = f"{fresh[0]['CycleEndTime']}"
