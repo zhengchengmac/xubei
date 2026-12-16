@@ -259,6 +259,20 @@ def test_raccoon_grant_and_rows_are_per_account(isolated, monkeypatch):
     assert [l.get("account") for l in bal] == [None, mod.magpie_account_id(rec2)]
 
 
+def test_workbuddy_ai_build_is_listed_and_credit_unit_counts(isolated, monkeypatch):
+    """国际版（workbuddy-ai）也归进 WorkBuddy 家族：行名带 AI；单位 credit（单数）也算分。"""
+    fake_magpie_auth(isolated, monkeypatch, {
+        "workbuddy": {"access": "w1", "uid": "u1", "accountId": "Eric Liu"},
+        "workbuddy-ai": {"access": "w2", "uid": "u2", "accountId": "a@b.com"},
+    })
+    recs = mod._workbuddy_accounts()
+    assert [r["_prov"] for r in recs] == ["workbuddy", "workbuddy-ai"]
+    assert mod._workbuddy_ids(recs[1], primary=False)[2] == "WorkBuddy AI（a@b.com）"
+    pkgs = [{"CapacityUnit": "credit", "CapacitySize": 25},
+            {"CapacityUnit": "point", "CapacitySize": 100}]
+    assert [p["CapacitySize"] for p in mod._wb_credit_packages(pkgs)] == [25]
+
+
 def test_trae_rows_are_per_account(isolated, monkeypatch):
     """Trae 两个账号：盘查各出一行，主账号保持原 key，第二个账号带账号标识。"""
     rec1 = {"access": "t1", "uid": "u1", "accountId": "Eric", "deviceId": "111111111111111"}

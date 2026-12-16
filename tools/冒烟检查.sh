@@ -426,11 +426,12 @@ fi
 # ㉞ WorkBuddy 只读 Magpie 令牌：登录与续期都由 Magpie 独占，续杯不许再自己续期，
 #    桌面端那条自持链（IDE 登录库 / .codebuddy-auth.json / --seed-workbuddy）必须已经删干净
 if grep -Fq "def workbuddy_call(rec" 领积分.py && \
-   grep -Fq 'magpie_auth_all("workbuddy")' 领积分.py && \
+   grep -Fq "def _workbuddy_accounts" 领积分.py && \
+   grep -Fq '"workbuddy-ai"' 领积分.py && \
    ! grep -Fq '_wb_refresh' 领积分.py && \
    ! grep -Fq 'seed-workbuddy' 领积分.py && \
    ! grep -Fq '.codebuddy-auth.json' 领积分.py; then
-  ok "WorkBuddy 只读 Magpie 令牌（桌面端自持续期链已删干净）"
+  ok "WorkBuddy 只读 Magpie 令牌（国内版 + 国际版，桌面端自持续期链已删干净）"
 else
   bad "WorkBuddy 仍在自己续期，或没走 Magpie 凭据——refresh token 一次性，会把 Magpie 踢下线"
 fi
@@ -453,7 +454,7 @@ fi
 # ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，
 #    加进去会让那一行虚高 15000 分；note 里要如实提一句
 if grep -Fq "def _wb_credit_packages" 领积分.py && \
-   grep -Fq 'p.get("CapacityUnit") in (None, "credits")' 领积分.py && \
+   grep -Fq 'p.get("CapacityUnit") != "point"' 领积分.py && \
    grep -Fq '另有资源点' 领积分.py; then
   ok "WorkBuddy 资源点不算进分（note 里如实提一句）"
 else

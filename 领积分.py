@@ -1791,16 +1791,35 @@ def collect_minimax():
 WB_API = "https://copilot.tencent.com"
 WB_GROWTH = "https://www.workbuddy.cn"   # 成长计划（猫猫旅行）只在这个域名，令牌三个域名通用（实测）
 WB_UA = "WorkBuddy/5.13.1"               # 不带 UA 会被 WAF 拒 403
+# 国际版（WorkBuddy AI）是另一套站点：主机和客户端版本都不同，接口路径一样
+WB_HOSTS = {"workbuddy": WB_API, "workbuddy-ai": "https://www.workbuddy.ai"}
+WB_UAS = {"workbuddy": WB_UA, "workbuddy-ai": "WorkBuddy/5.12.4"}
+WB_APPS = {"workbuddy": "/Applications/WorkBuddy.app",
+           "workbuddy-ai": "/Applications/WorkBuddy AI.app"}
 
 
-def workbuddy_call(rec, path, body=None, method="POST", host=WB_API):
+def _workbuddy_accounts():
+    """Magpie 里全部 WorkBuddy 账号：国内版（workbuddy）+ 国际版（workbuddy-ai），国内在前。
+    每条记录带一个 _prov 字段，后面的接口按它选主机、UA 和图标。"""
+    out = []
+    for prov in ("workbuddy", "workbuddy-ai"):
+        try:
+            out.extend(dict(r, _prov=prov) for r in magpie_auth_all(prov))
+        except RuntimeError:
+            continue      # 这一家没登录就跳过
+    return out
+
+
+def workbuddy_call(rec, path, body=None, method="POST", host=None):
     """用 Magpie 存的那份登录打 WorkBuddy 接口，返回 (code, data)。
     接口同时用 HTTP 状态码和 body 里的 code 表达结果（今天已签到就是 HTTP 400 + code 10001），
     所以 4xx 也要把 body 解出来。令牌只读：过期就如实说等 Magpie 刷新，绝不自己续期。"""
+    prov = rec.get("_prov") or "workbuddy"
+    base = host or WB_HOSTS.get(prov, WB_API)
     try:
-        code, _, resp = http(host + path, method=method, body=(None if method == "GET" else body or {}),
+        code, _, resp = http(base + path, method=method, body=(None if method == "GET" else body or {}),
                              headers={"Authorization": f"Bearer {rec['access']}",
-                                      "User-Agent": WB_UA,
+                                      "User-Agent": WB_UAS.get(prov, WB_UA),
                                       "X-User-Id": str(rec.get("uid") or ""),
                                       "X-Domain": str(rec.get("domain") or "www.workbuddy.cn"),
                                       "X-Product": "SaaS", "X-IDE-Type": "WorkBuddy",
@@ -1850,22 +1869,25 @@ def _workbuddy_ids(rec, primary):
     """(盘查行 key, 台账账号标识, 行名)。主账号保持原来的 key 和台账口径，多出来的账号各带自己的标识。"""
     label = magpie_account_label(rec)
     acct = "" if primary else magpie_account_id(rec)
-    return ("codebuddy" if primary else f"codebuddy-{acct}"), acct, (f"WorkBuddy（{label}）" if label else "WorkBuddy")
+    prefix = "WorkBuddy AI" if rec.get("_prov") == "workbuddy-ai" else "WorkBuddy"
+    return ("codebuddy" if primary else f"codebuddy-{acct}"), acct, (f"{prefix}（{label}）" if label else prefix)
 
 
 def _wb_credit_packages(pkgs):
     """只留单位是「分」的资源包。资源点（point）是另一种单位，不能当分加进去
-    （2026-12-16 实测：新账号名下有 15000 资源点包，加进去会让余额虚高 15000 分）。"""
-    return [p for p in pkgs if p.get("CapacityUnit") in (None, "credits")]
+    （2026-12-16 实测：新账号名下有 15000 资源点包，加进去会让余额虚高 15000 分）。
+    单位写法有 credits（国内版）/ credit（国际版）两种，都算分。"""
+    return [p for p in pkgs if p.get("CapacityUnit") != "point"]
 
 
 def _inventory_workbuddy_one(rec, primary=False):
     """一个账号的盘查行 + 返回剩余积分合计（拿不到返回 None，给台账快照用）。"""
     key, acct, name = _workbuddy_ids(rec, primary)
+    app = WB_APPS.get(rec.get("_prov") or "workbuddy", "/Applications/WorkBuddy.app")
     try:
         all_pkgs = workbuddy_packages(rec)
     except RuntimeError as e:
-        inventory_add(key, name, "/Applications/WorkBuddy.app",
+        inventory_add(key, name, app,
                       note=f"读不到（{e}）", state_text=short_state(str(e)))
         return None
     pkgs = _wb_credit_packages(all_pkgs)
@@ -1884,7 +1906,9 @@ def _inventory_workbuddy_one(rec, primary=False):
     remain = sum(pkg_remain(p) for p in pkgs)
     active = [p for p in pkgs if pkg_remain(p) > 0]
     expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
-    inventory_add(key, name, "/Applications/WorkBuddy.app",
+    # 「签到 100 分/天进 30 天包」是国内版的口径，国际版每日 25 分，别硬套
+    daily = "" if rec.get("_prov") == "workbuddy-ai" else "（签到 100 分/天进 30 天包）"
+    inventory_add(key, name, app,
                   unit="分",
                   total=(total if pkgs else None),
                   remaining=(remain if pkgs else None),
@@ -1893,7 +1917,7 @@ def _inventory_workbuddy_one(rec, primary=False):
                   used=(total - remain if pkgs and total else None),
                   expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
                   expires_days=(_days_until(expires) if expires else None),
-                  note=(f"Magpie 同一账号 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}"
+                  note=(f"Magpie 同一账号 · {len(pkgs)} 个资源包{daily}；最早到期 {_cn_date(expires) or '无'}"
                         if pkgs else "名下没有积分资源包")
                        + (f"；另有资源点 {points}（另一种单位，不算进分）" if points else ""))
     line = _balance_line("CodeBuddy", credits=remain)
@@ -1904,12 +1928,11 @@ def _inventory_workbuddy_one(rec, primary=False):
 
 
 def inventory_workbuddy():
-    """盘查行：Magpie 里每个 WorkBuddy 账号各一行。"""
-    try:
-        recs = magpie_auth_all("workbuddy")
-    except RuntimeError as e:
+    """盘查行：Magpie 里每个 WorkBuddy 账号各一行（国内版 + 国际版）。"""
+    recs = _workbuddy_accounts()
+    if not recs:
         inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
-                      note=str(e), state_text="没登录")
+                      note="Magpie 里没有 WorkBuddy 的登录，先在 Magpie 里登录一次", state_text="没登录")
         return
     for i, rec in enumerate(recs):
         _inventory_workbuddy_one(rec, primary=(i == 0))
@@ -2010,18 +2033,22 @@ def _collect_workbuddy_one(rec, primary=False):
     """一个账号的每日签到（+ 猫猫旅行），返回 {name, state, detail}。重复调用回 400/10001，不重复发放。"""
     key, acct, name = _workbuddy_ids(rec, primary)
     label = magpie_account_label(rec) or "WorkBuddy"
+    app = WB_APPS.get(rec.get("_prov") or "workbuddy", "/Applications/WorkBuddy.app")
     gid = f"workbuddy-checkin-{acct + '-' if acct else ''}{datetime.now():%Y-%m-%d}"
     try:
         code, resp = workbuddy_call(rec, "/billing/meter/daily-checkin")
     except RuntimeError as e:
-        inventory_add(key, name, "/Applications/WorkBuddy.app",
+        inventory_add(key, name, app,
                       note=str(e), state_text=short_state(str(e)))
         return {"name": label, "state": "error", "detail": str(e)}
     _inventory_workbuddy_one(rec, primary)   # 签到已发生在上面；快照在盘查函数里记，领完的数
-    try:
-        travel = workbuddy_travel(rec, acct)
-    except Exception as e:      # 旅行是额外零头，坏了不能把签到整家打成失败
-        travel = f"旅行异常（{e}）"
+    if rec.get("_prov") == "workbuddy-ai":
+        travel = ""      # 猫猫旅行是国内版成长计划的接口，国际版没接过，不去碰
+    else:
+        try:
+            travel = workbuddy_travel(rec, acct)
+        except Exception as e:      # 旅行是额外零头，坏了不能把签到整家打成失败
+            travel = f"旅行异常（{e}）"
     if code == 200 and resp.get("code") == 0:
         data = resp.get("data") or {}
         credit = data.get("credit") or 0
@@ -2042,8 +2069,9 @@ def _collect_workbuddy_one(rec, primary=False):
             grant["account"], grant["account_name"] = acct, label
         LEDGER_LINES.append(grant)
         suffix = f"，连续 {streak} 天" if streak else ""
+        tail = f"（+{credit} 分{suffix}）"
         return {"name": label, "state": "claimed",
-                "detail": f"签到成功（+{credit} 分{suffix}）｜{travel}"}
+                "detail": f"签到成功{tail}" + (f"｜{travel}" if travel else "")}
     if resp.get("code") == 10001:
         log(f"[CodeBuddy] {label} 今日已签到")
         # 为什么补记：签到是幂等的，别的途径（另一台机器/客户端、或当天早些时候）签过了，
@@ -2062,17 +2090,18 @@ def _collect_workbuddy_one(rec, primary=False):
             if acct:
                 grant["account"], grant["account_name"] = acct, label
             LEDGER_LINES.append(grant)
-        return {"name": label, "state": "already", "detail": f"今日已签到｜{travel}"}
+        return {"name": label, "state": "already",
+                "detail": "今日已签到" + (f"｜{travel}" if travel else "")}
     return {"name": label, "state": "error",
             "detail": f"签到失败（{str(resp.get('msg') or resp)[:80]}）"}
 
 
 def collect_workbuddy():
-    """Magpie 里每个 WorkBuddy 账号各签一次，汇总成一条 {name, state, detail}。"""
-    try:
-        recs = magpie_auth_all("workbuddy")
-    except RuntimeError as e:
-        return {"name": "WorkBuddy", "state": "error", "detail": str(e)}
+    """Magpie 里每个 WorkBuddy 账号各签一次（国内版 + 国际版），汇总成一条 {name, state, detail}。"""
+    recs = _workbuddy_accounts()
+    if not recs:
+        return {"name": "WorkBuddy", "state": "error",
+                "detail": "Magpie 里没有 WorkBuddy 的登录，先在 Magpie 里登录一次"}
     return _merge_account_items("WorkBuddy", [_collect_workbuddy_one(rec, primary=(i == 0))
                                               for i, rec in enumerate(recs)])
 
