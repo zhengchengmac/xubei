@@ -342,13 +342,14 @@ else
   bad "商汤小浣熊签到缺失，或没走「先读账单、未入账才触发」"
 fi
 
-# ㉘ WorkBuddy「今天已签到」（别处签过）也要补记当日台账：金额取当天新建的签到包面值，
-#    找不到就只报已签不记数——不许硬编 100 冒充
-if grep -Fq "def _workbuddy_today_checkin_package" 领积分.py && \
-   grep -Fq 'if size >= 50 and size > best_size:' 领积分.py && \
-   grep -Fq '_workbuddy_today_checkin_package()' 领积分.py && \
-   grep -Fq '按当天新建的签到包补记' 领积分.py; then
-  ok "WorkBuddy 已签补记（按当天签到包面值，找不到不编数）"
+# ㉘ WorkBuddy「今天已签到」（别处签过）也要补记当日台账：金额问 WorkBuddy 自己的签到状态
+#    （today_credit），读不到就只报已签不记数——不许硬编 100 冒充，也不许按「当天最大的包」猜
+#    （新账号当天还会建 15000 的赠送包，猜错会把赠送记成签到）
+if grep -Fq "def _workbuddy_today_credit" 领积分.py && \
+   grep -Fq 'checkin-activity-status' 领积分.py && \
+   grep -Fq '_workbuddy_today_credit(rec)' 领积分.py && \
+   grep -Fq '按 WorkBuddy 自己报的今日签到分补记' 领积分.py; then
+  ok "WorkBuddy 已签补记（金额问 WorkBuddy 自己的今日签到分，读不到不编数）"
 else
   bad "WorkBuddy 已签补记缺失——今日实领会一直是 0"
 fi
@@ -394,13 +395,49 @@ fi
 #    走 slot → context → check_in 链路，额度取 Magpie 同份，不编分母
 if grep -Fq "def collect_lobsterai" 领积分.py && \
    grep -Fq "def inventory_lobsterai" 领积分.py && \
-   grep -Fq 'magpie_auth("lobsterai")' 领积分.py && \
+   grep -Fq 'magpie_auth_all("lobsterai")' 领积分.py && \
    grep -Fq 'items.append(collect_lobsterai())' 领积分.py && \
    grep -Fq '"lobsterai": inventory_lobsterai' 领积分.py && \
    grep -Fq '"LobsterAI": "lobsterai"' Sources/main.swift; then
   ok "LobsterAI 签到与额度盘查接入（只读 Magpie 凭据，不刷新令牌）"
 else
   bad "LobsterAI 签到或额度盘查接入缺失"
+fi
+
+# ㉝ 多账号：LobsterAI / WorkBuddy 都按 Magpie 里的全部账号枚举（主账号键就是 provider，
+#    多出来的是 provider#<后缀>），每个账号各签一次、各出一行；台账 grant_id 必须带账号，
+#    否则两个账号同一天会互相顶掉（第二个账号的入账被去重吞掉）
+if grep -Fq "def magpie_auth_all" 领积分.py && \
+   grep -Fq "def magpie_providers" 领积分.py && \
+   grep -Fq 'f"codebuddy-{acct}"' 领积分.py && \
+   grep -Fq 'f"lobsterai-{acct}"' 领积分.py && \
+   grep -Fq "workbuddy-checkin-{acct + '-' if acct else ''}" 领积分.py && \
+   grep -Fq "lobsterai-{acct + '-' if acct else ''}" 领积分.py; then
+  ok "LobsterAI / WorkBuddy 多账号各签一次各出一行（grant_id 带账号，不互相顶掉）"
+else
+  bad "多账号枚举缺失，或台账 grant_id 没带账号——第二个账号的入账会被去重吞掉"
+fi
+
+# ㉞ WorkBuddy 只读 Magpie 令牌：登录与续期都由 Magpie 独占，续杯不许再自己续期，
+#    桌面端那条自持链（IDE 登录库 / .codebuddy-auth.json / --seed-workbuddy）必须已经删干净
+if grep -Fq "def workbuddy_call(rec" 领积分.py && \
+   grep -Fq 'magpie_auth_all("workbuddy")' 领积分.py && \
+   ! grep -Fq '_wb_refresh' 领积分.py && \
+   ! grep -Fq 'seed-workbuddy' 领积分.py && \
+   ! grep -Fq '.codebuddy-auth.json' 领积分.py; then
+  ok "WorkBuddy 只读 Magpie 令牌（桌面端自持续期链已删干净）"
+else
+  bad "WorkBuddy 仍在自己续期，或没走 Magpie 凭据——refresh token 一次性，会把 Magpie 踢下线"
+fi
+
+# ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> 归到各自家族，
+#    今日实领与消耗行按账号分开算（照 Qoder 多账号的写法）
+if grep -Fq 'for base in ["zcode", "qoder", "codebuddy", "lobsterai"]' Sources/main.swift && \
+   grep -Fq 'multiAccounts[service' Sources/main.swift && \
+   grep -Fq 'svc == "LobsterAI" || svc == "CodeBuddy"' Sources/main.swift; then
+  ok "菜单栏按账号分行（今日实领与消耗各算各的）"
+else
+  bad "菜单栏没认多账号家族——两行会显示同一份今日实领，消耗也会混成一个序列"
 fi
 
 if [ "$FAIL" -eq 0 ]; then

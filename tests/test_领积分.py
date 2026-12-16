@@ -1,5 +1,7 @@
 """五个已确认 bug 的防复发测试：全部用假数据和临时目录，不碰真实账号、不发真实请求。"""
+import json
 import subprocess
+from datetime import datetime
 
 import pytest
 
@@ -131,3 +133,86 @@ def test_zcode_expires_wording_follows_quota_period(monkeypatch, isolated, perio
     mod.inventory_zcode()
     expires = mod.INVENTORY[0]["expires"]
     assert expires.endswith(" 重置") if recurring else expires.startswith("有效期到 ")
+
+
+# ---- 多账号（2026-12-16）：Magpie 里同一家接了两个账号，两个都要签到、都要各出一行 ----
+def fake_magpie_auth(tmp_path, monkeypatch, accounts):
+    """把 Magpie 的登录记录换成假数据（键 → 记录），不读真文件。"""
+    path = tmp_path / "plugin-auth.json"
+    path.write_text(json.dumps(accounts, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(mod, "MAGPIE_AUTH", path)
+
+
+def test_magpie_auth_all_lists_every_account_primary_first(isolated, monkeypatch):
+    fake_magpie_auth(isolated, monkeypatch, {
+        "lobsterai#ab12cd": {"access": "a2", "uid": "u2", "accountId": "177****2775"},
+        "lobsterai": {"access": "a1", "uid": "u1", "accountId": "130****2775"},
+        "workbuddy": {"access": "w1", "uid": "w1", "accountId": "Eric Liu"},
+        "raccoon": {"access": "r1", "uid": "r1", "accountId": "别的家"},
+        "lobsterai#noaccess": {"uid": "u3", "accountId": "没令牌的"},   # 没 access 的不算
+    })
+    assert [r["accountId"] for r in mod.magpie_auth_all("lobsterai")] == ["130****2775", "177****2775"]
+    assert [r["accountId"] for r in mod.magpie_auth_all("workbuddy")] == ["Eric Liu"]
+    with pytest.raises(RuntimeError):
+        mod.magpie_auth_all("doubao")
+
+
+def test_lobsterai_grant_is_recorded_per_account(isolated, monkeypatch):
+    """两个账号同一天各签一次，台账各记一条；同一个账号再记一次不重复入账。"""
+    rec1 = {"access": "a1", "uid": "u1", "accountId": "130****2775"}
+    rec2 = {"access": "a2", "uid": "u2", "accountId": "177****2775"}
+    mod.record_lobsterai_grant(100, rec1, primary=True)
+    mod.record_lobsterai_grant(100, rec2, primary=False)
+    mod.record_lobsterai_grant(100, rec2, primary=False)
+    assert len(mod.LEDGER_LINES) == 2
+    primary = next(l for l in mod.LEDGER_LINES if "account" not in l)
+    second = next(l for l in mod.LEDGER_LINES if l.get("account"))
+    assert primary["grant_id"] == f"lobsterai-{datetime.now():%Y-%m-%d}"
+    assert second["grant_id"] == f"lobsterai-{mod.magpie_account_id(rec2)}-{datetime.now():%Y-%m-%d}"
+    assert second["account_name"] == "177****2775"
+    # 落盘去重按 grant_id：两条都要留下，不能因为同一天就把第二个账号那笔吞掉
+    mod._flush_ledger_lines()
+    saved = [json.loads(raw) for raw in mod.LEDGER_FILE.read_text(encoding="utf-8").splitlines()]
+    assert {l["grant_id"] for l in saved} == {primary["grant_id"], second["grant_id"]}
+
+
+def test_workbuddy_inventory_writes_one_row_per_account(isolated, monkeypatch):
+    fake_magpie_auth(isolated, monkeypatch, {
+        "workbuddy": {"access": "w1", "uid": "u1", "accountId": "Eric Liu"},
+        "workbuddy#zz": {"access": "w2", "uid": "u2", "accountId": "177****2775"},
+    })
+    monkeypatch.setattr(mod, "workbuddy_call", lambda rec, path, body=None, method="POST", host=None: (
+        200, {"code": 0, "data": {"Response": {"Data": {"Accounts": [
+            {"CapacitySize": 500, "CapacityRemain": 500, "CycleCapacityRemain": 500,
+             "CycleEndTime": "2026-12-31 23:59:59"}]}}}}))
+    mod.inventory_workbuddy()
+    assert [r["key"] for r in mod.INVENTORY] == ["codebuddy", f"codebuddy-{mod.magpie_account_id({'uid': 'u2'})}"]
+    assert [r["name"] for r in mod.INVENTORY] == ["WorkBuddy（Eric Liu）", "WorkBuddy（177****2775）"]
+    bal = [l for l in mod.LEDGER_LINES if l["type"] == "balance"]
+    assert [l.get("account") for l in bal] == [None, mod.magpie_account_id({"uid": "u2"})]
+
+
+def test_workbuddy_already_signed_records_vendor_amount_not_a_gift_package(isolated, monkeypatch):
+    """新账号当天还会建赠送包（15000）：补记金额必须问 WorkBuddy 自己的今日签到分，不能按当天最大的包猜。"""
+    rec = {"access": "w2", "uid": "u2", "accountId": "177****2775"}
+    now_ms = int(mod.time.time() * 1000)
+
+    def fake_call(rec_, path, body=None, method="POST", host=None):
+        if path == "/billing/meter/daily-checkin":
+            return 400, {"code": 10001, "msg": "今天已签到"}
+        if path == "/v2/billing/meter/checkin-activity-status":
+            return 200, {"code": 0, "data": {"today_checked_in": True, "today_credit": 100}}
+        if path == "/billing/meter/get-user-resource":
+            return 200, {"code": 0, "data": {"Response": {"Data": {"Accounts": [
+                {"CapacitySize": 15000, "CapacityRemain": 15000, "CycleCapacityRemain": 15000,
+                 "CreateTime": now_ms, "CycleEndTime": "2026-12-31 23:59:59"},
+                {"CapacitySize": 100, "CapacityRemain": 100, "CycleCapacityRemain": 100,
+                 "CreateTime": now_ms, "CycleEndTime": "2027-01-16 16:08:30"}]}}}}
+        return 200, {"code": 0, "data": {"state": "traveling"}}
+
+    monkeypatch.setattr(mod, "workbuddy_call", fake_call)
+    item = mod._collect_workbuddy_one(rec, primary=False)
+    assert item["state"] == "already"
+    grant = next(l for l in mod.LEDGER_LINES if l["type"] == "grant")
+    assert grant["amount"] == 100, "把赠送包当成了签到包"
+    assert grant["expires_at"] == "2027-01-16 16:08:30"

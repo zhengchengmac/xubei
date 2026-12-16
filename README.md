@@ -14,7 +14,7 @@ macOS 菜单栏小工具。每天定时跑一轮，把各家送的活动积分/�
 | Kimi | — | 是（套餐到期日） |
 | ZCode | — | 是（一次性/周期额度） |
 | DeepSeek | — | 是（余额，需自备 API Key） |
-| WorkBuddy | 是 | 是（CodeBuddy/WorkBuddy 同一账号同一套，签到在这里） |
+| WorkBuddy | 是 | 是（借 Magpie 已登录的凭据，Magpie 里几个账号就各签一次、各出一行） |
 | AutoClaw | 是 | 是（借 Magpie 已登录的凭据，签到 +200/天 + 连签卡片 +300/天——卡片用接口领，不用打开桌面端；另有登录活跃奖励按当日活动实发） |
 | CodeArts | 是 | 是（借 Magpie 已登录的凭据，每日签到 +100 积分） |
 | Marvis | — | 是（腾讯 Marvis 令牌，1000 万 token/天，借 Magpie 凭据只读；没有签到通道） |
@@ -25,7 +25,7 @@ macOS 菜单栏小工具。每天定时跑一轮，把各家送的活动积分/�
 
 读不到的一律如实标出来，不猜、不编。
 
-AutoClaw / CodeArts 的登录与令牌刷新由 Magpie 的插件独占（刷新令牌是一次性的，两边各刷会互相踢下线），
+AutoClaw / CodeArts / WorkBuddy / LobsterAI 的登录与令牌刷新由 Magpie 的插件独占（刷新令牌是一次性的，两边各刷会互相踢下线），
 所以续杯**只读** Magpie 存好的 access，不登录、不刷新、不写回。华为的临时凭据约两小时一换，
 过期时那一行会写「等 Magpie 刷新」，Magpie 一刷新就自动恢复。
 

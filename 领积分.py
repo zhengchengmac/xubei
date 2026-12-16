@@ -7,7 +7,7 @@ Qoder 有两条互不依赖的领取通道：QoderWake CN 的本机服务（装�
 没装 / 卸载 QoderWake CN 也照领，走的是同一套直连接口（2026-11-25 核实）。
 Trae 读本地登录态换 token 直连接口。
 MiniMax Code 读本地 OAuth 凭据；token 快过期时续期，先写回再领。
-CodeBuddy 读 CodeBuddyExtension 的明文登录文件直连签到接口（积分与 WorkBuddy 同一套）。
+WorkBuddy 只读 Magpie 存好的登录令牌直连签到接口（登录与续期都由 Magpie 独占，续杯绝不刷新）。
 凭证只在内存中使用，绝不打印、绝不进 git。
 """
 import base64
@@ -1811,175 +1811,39 @@ def collect_minimax():
     return {"name": "MiniMax", "state": "claimed", "detail": f"签到成功（第 {claim.get('day_no')} 天 +{points} 分）"}
 
 
-# ---------------------------------------------------------------- CodeBuddy（WorkBuddy 积分）
-# 登录文件是 CodeBuddyExtension 写的明文 JSON（不是钥匙串那份）；积分和 WorkBuddy/CodeBuddy IDE 同一套。
-# 客户端那份只读：续期出来的新链写进自己这份 .codebuddy-auth.json（0600）。
-# 写回客户端文件会把它手里的旧 refreshToken 作废（refresh token 一次性），等于把 IDE 踢下线。
-WB_AUTH = HOME / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info"
+# ---------------------------------------------------------------- WorkBuddy（只读 Magpie 凭据签到 + 额度）
+# 登录与令牌刷新由 Magpie 的 workbuddy 插件独占，续杯只读 ~/.config/magpie/plugin-auth.json 里的
+# access token，绝不登录、不刷新、不写回。Magpie 里接了几个账号就几个账号各签一次、各出一行。
 WB_API = "https://copilot.tencent.com"
 WB_GROWTH = "https://www.workbuddy.cn"   # 成长计划（猫猫旅行）只在这个域名，令牌三个域名通用（实测）
-WB_STORE = Path(__file__).resolve().parent / ".codebuddy-auth.json"
-WB_DEAD = Path(__file__).resolve().parent / ".codebuddy-dead"   # 熔断：服务端作废的链，别再拿它撞续期接口
-WB_UA = "CLI/2.108.1 CodeBuddy/2.108.1"
+WB_UA = "WorkBuddy/5.13.1"               # 不带 UA 会被 WAF 拒 403
 
 
-class WbAuthError(RuntimeError):
-    """凭据链救不回来（服务端已作废），只能打开 WorkBuddy 重新登录。"""
-
-
-WB_IDE_STATE = HOME / "Library" / "Application Support" / "CodeBuddy CN" / "User" / "globalStorage" / "state.vscdb"
-WB_IDE_KEYCHAIN = "CodeBuddy CN Safe Storage"
-# 判断「还依不依赖 CodeBuddy CN」看 App 在不在，不看登录库——卸载后数据目录还留着
-WB_IDE_APP = Path("/Applications/CodeBuddy CN.app")
-
-
-def workbuddy_ide_auth():
-    """CodeBuddy IDE 自己那份登录态：登录库里 secret://…accessTokencn 一条，Electron safeStorage 加密。
-    IDE 会自己续期，这份通常比扩展目录里的明文副本新。**只读**（mode=ro），绝不写回。"""
-    if not WB_IDE_STATE.exists():
-        raise RuntimeError("没找到 CodeBuddy IDE 的登录库")
-    con = sqlite3.connect(f"file:{WB_IDE_STATE}?mode=ro", uri=True)
-    try:
-        row = con.execute("select value from itemTable where key like '%accessTokencn%'").fetchone()
-    finally:
-        con.close()
-    if not row:
-        raise RuntimeError("CodeBuddy IDE 的登录库里没有登录态那一条")
-    env = json.loads(row[0] if isinstance(row[0], str) else row[0].decode("utf-8", "replace"))
-    data = env.get("data")
-    buf = bytes(data) if isinstance(data, list) else base64.b64decode(data)
-    if buf[:3] != b"v10":
-        raise RuntimeError("登录态加密前缀不是 v10，格式变了")
-    # 30 秒拿不到就当成没授权：宁可退回扩展目录的副本报一句人话，也不把无人值守那轮卡在这
-    p = subprocess.run(["security", "find-generic-password", "-w", "-s", WB_IDE_KEYCHAIN],
-                       capture_output=True, text=True, timeout=30)
-    if p.returncode:
-        raise RuntimeError("读不到 CodeBuddy 在钥匙串里的口令（授权被拒？）")
-    key = hashlib.pbkdf2_hmac("sha1", p.stdout.strip().encode(), b"saltysalt", 1003, 16)
-    s = json.loads(unpad(AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(buf[3:]), 16).decode("utf-8"))
-    auth = s.get("auth") or {}
-    if not auth.get("accessToken"):
-        raise RuntimeError("CodeBuddy IDE 登录态里没有 accessToken")
-    return auth
-
-
-def _wb_store_chain():
-    """读我们自己持着的那条链（.codebuddy-auth.json）。每次续期都会落盘，
-    CodeBuddy CN 卸载后这就是唯一来源。"""
-    if not WB_STORE.exists():
-        return None
-    try:
-        mine = json.loads(WB_STORE.read_text(encoding="utf-8"))
-    except ValueError:
-        return None
-    if not (mine.get("accessToken") and mine.get("refreshToken")):
-        return None
-    return mine
-
-
-def _wb_chain():
-    """取当前凭据链。出处优先级：
-    ① CodeBuddy CN 还装着 → 用它自己那份（它会续期），seed 对得上就复用我们刷过的链；
-    ② 它没装（或自检模拟没装）→ 用我们自持的 .codebuddy-auth.json，不碰任何客户端文件；
-    ③ 再退回扩展目录的明文副本（老兜底）。
-    切换点在「App 在不在」，不是「登录库文件在不在」——卸载后数据目录还留着，
-    只按文件判断会继续拿旧令牌去撞续期接口，把整条链判死。"""
-    ide_auth, ide_err = None, None
-    if os.environ.get("XUPEI_WB_NO_IDE") == "1" or not WB_IDE_APP.exists():
-        ide_err = "CodeBuddy CN 没装"
-    else:
-        try:
-            ide_auth = workbuddy_ide_auth()
-        except Exception as e:
-            ide_err = e
-
-    if ide_auth is None:
-        mine = _wb_store_chain()
-        if mine:
-            log(f"[CodeBuddy] 不依赖客户端（{ide_err}），用自持凭据")
-            return mine
-        if not WB_AUTH.exists():
-            raise WbAuthError(f"读不到 CodeBuddy 的登录态（{ide_err}），重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
-        log(f"[CodeBuddy] IDE 登录态读不到，退回扩展目录副本：{ide_err}")
-        auth = json.loads(WB_AUTH.read_text(encoding="utf-8")).get("auth") or {}
-        if not auth.get("accessToken"):
-            raise WbAuthError("扩展目录副本里没有 accessToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
-        seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
-        return {"seed": seed, "accessToken": auth["accessToken"],
-                "refreshToken": auth.get("refreshToken"),
-                "expiresAt": auth.get("expiresAt") or 0,
-                "domain": auth.get("domain") or "www.codebuddy.cn"}
-
-    auth = ide_auth
-    if not auth.get("accessToken"):
-        raise WbAuthError("CodeBuddy 登录态里没有 accessToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
-    seed = hashlib.sha1(auth["accessToken"].encode()).hexdigest()[:12]
-    mine = _wb_store_chain()
-    if mine and mine.get("seed") == seed:
-        return mine
-    return {"seed": seed, "accessToken": auth["accessToken"],
-            "refreshToken": auth.get("refreshToken"),
-            "expiresAt": auth.get("expiresAt") or 0,
-            "domain": auth.get("domain") or "www.codebuddy.cn"}
-
-
-def _wb_refresh(chain):
-    """用 refreshToken 换新链。拿到先落盘再返回——refresh token 是一次性的，不落盘等于把链丢掉。"""
-    if not chain.get("refreshToken"):
-        raise WbAuthError("CodeBuddy 登录文件里没有 refreshToken，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
-    if WB_DEAD.exists() and WB_DEAD.read_text(encoding="utf-8").strip() == chain["seed"]:
-        raise WbAuthError("CodeBuddy 登录已失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy（已停止自动续期）")
-    for host in (chain.get("domain") or "www.codebuddy.cn", WB_API[8:]):
-        try:
-            _, _, resp = http(f"https://{host}/v2/plugin/auth/token/refresh", method="POST", body={},
-                              headers={"X-Refresh-Token": chain["refreshToken"],
-                                     "X-Auth-Refresh-Source": "plugin", "X-Domain": host,
-                                     "X-Product": "SaaS", "User-Agent": WB_UA,
-                                     "Accept": "application/json"})
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):   # 12153：这条链服务端已作废，重试第二次也不会活
-                _write_atomic(WB_DEAD, chain["seed"])
-                raise WbAuthError("CodeBuddy 登录已失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy") from e
-            continue
-        except Exception:
-            continue
-        data = resp.get("data") if isinstance(resp, dict) else None
-        if not (isinstance(resp, dict) and resp.get("code") == 0 and data and data.get("accessToken")):
-            continue
-        fresh = {"seed": chain["seed"], "accessToken": data["accessToken"],
-                 "refreshToken": data.get("refreshToken") or chain["refreshToken"],
-                 # 没给 expiresIn 就当不知道到期时间，靠接口 401 触发续期
-                 "expiresAt": int(time.time() * 1000) + int(data["expiresIn"]) * 1000 if data.get("expiresIn") else 0,
-                 "domain": data.get("domain") or chain.get("domain") or "www.codebuddy.cn"}
-        _write_atomic(WB_STORE, json.dumps(fresh, ensure_ascii=False), mode=0o600)
-        WB_DEAD.unlink(missing_ok=True)   # 续期成功=链是活的，熔断跟着上一次登录作废
-        until = (f"{datetime.fromtimestamp(fresh['expiresAt'] / 1000):%m-%d %H:%M}"
-                 if fresh["expiresAt"] else "未知")
-        log(f"[CodeBuddy] 凭据已自动续期（有效期到 {until}）")
-        return fresh
-    raise WbAuthError("CodeBuddy 续期失败，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy")
-
-
-def workbuddy_token(refresh_now=False):
-    chain = _wb_chain()
-    expires = chain.get("expiresAt") or 0
-    if refresh_now or (expires and expires / 1000 < time.time() + 300):
-        chain = _wb_refresh(chain)
-    return chain["accessToken"]
-
-
-def workbuddy_call(token, path, body=None, method="POST", host=WB_API):
-    """返回 (code, data)。接口同时用 HTTP 状态码和 body 里的 code 表达结果
-    （今天已签到就是 HTTP 400 + code 10001），所以 4xx 也要把 body 解出来。"""
+def workbuddy_call(rec, path, body=None, method="POST", host=WB_API):
+    """用 Magpie 存的那份登录打 WorkBuddy 接口，返回 (code, data)。
+    接口同时用 HTTP 状态码和 body 里的 code 表达结果（今天已签到就是 HTTP 400 + code 10001），
+    所以 4xx 也要把 body 解出来。令牌只读：过期就如实说等 Magpie 刷新，绝不自己续期。"""
     try:
         code, _, resp = http(host + path, method=method, body=(None if method == "GET" else body or {}),
-                             headers={"Authorization": f"Bearer {token}",
-                                      "User-Agent": "Mozilla/5.0",   # 不带 UA 会被 WAF 拒 403
+                             headers={"Authorization": f"Bearer {rec['access']}",
+                                      "User-Agent": WB_UA,
+                                      "X-User-Id": str(rec.get("uid") or ""),
+                                      "X-Domain": str(rec.get("domain") or "www.workbuddy.cn"),
+                                      "X-Product": "SaaS", "X-IDE-Type": "WorkBuddy",
+                                      "Content-Type": "application/json",
                                       "Accept": "application/json"})
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
         if e.code in (401, 403):
-            raise WbAuthError("登录态失效，重装一次 CodeBuddy CN、登录后跑 --seed-workbuddy") from e
+            # 403 带业务 msg 的是「这家不让你做这件事」（如没领养猫猫），不是登录过期，别混为一谈
+            msg = ""
+            try:
+                msg = str(json.loads(raw).get("msg") or "")
+            except ValueError:
+                pass
+            if e.code == 401 or not msg:
+                raise RuntimeError("WorkBuddy 登录已过期，等 Magpie 刷新或重登") from e
+            raise RuntimeError(f"WorkBuddy 拒绝：{msg}") from e
         try:
             return e.code, json.loads(raw)
         except ValueError:
@@ -1993,37 +1857,35 @@ def workbuddy_call(token, path, body=None, method="POST", host=WB_API):
     raise RuntimeError(f"返回不是 JSON（HTTP {code}）")
 
 
-def workbuddy_post(path, body=None):
-    """打一次接口，凭据临期就先续期、接口回 401 再续一次。服务端作废的链会把 WbAuthError 抛到顶。"""
-    for attempt in (1, 2):
-        try:
-            return workbuddy_call(workbuddy_token(refresh_now=(attempt == 2)), path, body)
-        except WbAuthError:
-            if attempt == 2:
-                raise
-
-
-def workbuddy_packages():
-    """名下所有积分资源包（免费包/积分包，各有周期）。"""
+def workbuddy_packages(rec):
+    """这个账号名下所有积分资源包（免费包/积分包，各有周期）。"""
     now = datetime.now()
     payload = {
         "PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca", "Status": [0, 3],
         "PackageEndTimeRangeBegin": f"{now:%Y-%m-%d %H:%M:%S}",
         "PackageEndTimeRangeEnd": f"{now + timedelta(days=101 * 365):%Y-%m-%d %H:%M:%S}",
     }
-    code, resp = workbuddy_post("/billing/meter/get-user-resource", payload)
+    code, resp = workbuddy_call(rec, "/billing/meter/get-user-resource", payload)
     accounts = (((resp.get("data") or {}).get("Response") or {}).get("Data") or {}).get("Accounts")
     if code != 200 or accounts is None:
         raise RuntimeError(f"额度接口异常（HTTP {code} {str(resp.get('msg'))[:60]}）")
     return accounts
 
 
-def inventory_workbuddy():
-    """盘查行 + 返回剩余积分合计（拿不到返回 None，给台账快照用）。"""
+def _workbuddy_ids(rec, primary):
+    """(盘查行 key, 台账账号标识, 行名)。主账号保持原来的 key 和台账口径，多出来的账号各带自己的标识。"""
+    label = magpie_account_label(rec)
+    acct = "" if primary else magpie_account_id(rec)
+    return ("codebuddy" if primary else f"codebuddy-{acct}"), acct, (f"WorkBuddy（{label}）" if label else "WorkBuddy")
+
+
+def _inventory_workbuddy_one(rec, primary=False):
+    """一个账号的盘查行 + 返回剩余积分合计（拿不到返回 None，给台账快照用）。"""
+    key, acct, name = _workbuddy_ids(rec, primary)
     try:
-        pkgs = workbuddy_packages()
+        pkgs = workbuddy_packages(rec)
     except RuntimeError as e:
-        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
+        inventory_add(key, name, "/Applications/WorkBuddy.app",
                       note=f"读不到（{e}）", state_text=short_state(str(e)))
         return None
     # 周期包（每月刷新的体验版 500 等）：本周期可用量在 CycleCapacityRemain，
@@ -2040,7 +1902,7 @@ def inventory_workbuddy():
     remain = sum(pkg_remain(p) for p in pkgs)
     active = [p for p in pkgs if pkg_remain(p) > 0]
     expires = min((p.get("CycleEndTime") or "" for p in active), default="") if active else ""
-    inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
+    inventory_add(key, name, "/Applications/WorkBuddy.app",
                   unit="分",
                   total=(total if pkgs else None),
                   remaining=(remain if pkgs else None),
@@ -2049,24 +1911,38 @@ def inventory_workbuddy():
                   used=(total - remain if pkgs and total else None),
                   expires=f"最早 {_cn_date(expires)} 到期" if expires else "接口未提供有效期",
                   expires_days=(_days_until(expires) if expires else None),
-                  note=f"与 WorkBuddy 同一账号同一套 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}" if pkgs
+                  note=f"Magpie 同一账号 · {len(pkgs)} 个资源包（签到 100 分/天进 30 天包）；最早到期 {_cn_date(expires) or '无'}" if pkgs
                        else "名下没有积分资源包")
-    LEDGER_LINES.append(_balance_line("CodeBuddy", credits=remain))
+    line = _balance_line("CodeBuddy", credits=remain)
+    if acct:
+        line["account"], line["account_name"] = acct, magpie_account_label(rec)
+    LEDGER_LINES.append(line)
     return remain if pkgs else None
 
 
-def workbuddy_travel():
+def inventory_workbuddy():
+    """盘查行：Magpie 里每个 WorkBuddy 账号各一行。"""
+    try:
+        recs = magpie_auth_all("workbuddy")
+    except RuntimeError as e:
+        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
+                      note=str(e), state_text="没登录")
+        return
+    for i, rec in enumerate(recs):
+        _inventory_workbuddy_one(rec, primary=(i == 0))
+
+
+def workbuddy_travel(rec, acct=""):
     """WorkBuddy 成长计划·派猫猫旅行：到站就领礼物，空闲且没到今日上限就再派一趟（上限由服务端判）。
     一趟 1~4 小时、5~10 分；每天三轮各跑一次，到站当天就能领。返回一句人话，坏了也不影响签到。"""
     try:
-        token = workbuddy_token()
-        _, st = workbuddy_call(token, "/activity/growth/buddy/travel/status", method="GET", host=WB_GROWTH)
+        _, st = workbuddy_call(rec, "/activity/growth/buddy/travel/status", method="GET", host=WB_GROWTH)
         if st.get("code") != 0:
             return f"旅行读不到（{str(st.get('msg'))[:40]}）"
         d = st.get("data") or {}
         state = str(d.get("state") or "")
         if state == "arrived":
-            _, r = workbuddy_call(token, "/activity/growth/buddy/travel/claim", host=WB_GROWTH)
+            _, r = workbuddy_call(rec, "/activity/growth/buddy/travel/claim", host=WB_GROWTH)
             if r.get("code") != 0:
                 return f"旅行礼物被拒（{str(r.get('msg'))[:40]}）"
             got = (r.get("data") or {}).get("credit") or d.get("reward_credit") or 0
@@ -2074,22 +1950,25 @@ def workbuddy_travel():
             # 旅行礼物没有到期时间：记 bonus 行，只进累计、不进到期看板，
             # 不写成 grant 免得污染「哪笔先作废」的判断（手册第四节）。
             if got:
-                LEDGER_LINES.append({"type": "bonus", "service": "CodeBuddy",
-                                     "grant_id": f"workbuddy-travel-{datetime.now():%Y-%m-%d}",
-                                     "amount": got, "unit": "分",
-                                     "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-                                     "note": "猫猫旅行"})
+                line = {"type": "bonus", "service": "CodeBuddy",
+                        "grant_id": f"workbuddy-travel-{acct + '-' if acct else ''}{datetime.now():%Y-%m-%d}",
+                        "amount": got, "unit": "分",
+                        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                        "note": "猫猫旅行"}
+                if acct:
+                    line["account"], line["account_name"] = acct, magpie_account_label(rec)
+                LEDGER_LINES.append(line)
             return f"旅行领到 {got} 分"
         if state == "idle":
             if d.get("daily_limit_reached"):
                 return "今日旅行次数已用完"
-            _, cfg = workbuddy_call(token, "/v2/activity/growth/buddy/travel/config",
+            _, cfg = workbuddy_call(rec, "/v2/activity/growth/buddy/travel/config",
                                     method="GET", host=WB_GROWTH)
             locs = (cfg.get("data") or {}).get("locations") or []
             if not locs:
                 return "暂无可用旅行地点"
             loc = locs[0]
-            _, r = workbuddy_call(token, "/v2/activity/growth/buddy/travel/depart",
+            _, r = workbuddy_call(rec, "/v2/activity/growth/buddy/travel/depart",
                                   body={"location_id": loc.get("id")}, host=WB_GROWTH)
             if r.get("code") != 0:
                 return f"派出被拒（{str(r.get('msg'))[:40]}）"
@@ -2101,18 +1980,34 @@ def workbuddy_travel():
             return "猫猫在路上，到站那轮自动领"
         return f"旅行状态看不懂（{state or '空'}）：下一轮再试"
     except RuntimeError as e:
+        if "no active buddy" in str(e):
+            return "这个账号还没领养猫猫，旅行跳过（领养要在 WorkBuddy 官网自己同意）"
         return f"旅行失败（{e}）"
 
 
-def _workbuddy_today_checkin_package():
-    """今天新建的签到包（面值 + 周期结束时间）。签到包是当天创建、面值较大（100）的那个；
-    零头包只有 7/10 分。取当天面值 ≥50 的最大者，找不到返回 (0, "")——不编数。"""
+def _workbuddy_today_credit(rec):
+    """今天实际签到发了多少分：问 WorkBuddy 自己的签到状态（today_credit）。
+    读不到或今天没签就返回 0，不编数。"""
     try:
-        pkgs = workbuddy_packages()
+        code, resp = workbuddy_call(rec, "/v2/billing/meter/checkin-activity-status")
     except RuntimeError:
-        return 0, ""
+        return 0
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    if code != 200 or not data.get("today_checked_in"):
+        return 0
+    try:
+        return int(float(data.get("today_credit") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _workbuddy_package_end(rec, size):
+    """今天新建、面值正好是这个数的资源包的周期结束时间（拿不到就空，不编）。"""
+    try:
+        pkgs = workbuddy_packages(rec)
+    except RuntimeError:
+        return ""
     today = datetime.now().date()
-    best_size, best_end = 0, ""
     for p in pkgs:
         try:
             created = datetime.fromtimestamp((p.get("CreateTime") or 0) / 1000)
@@ -2121,67 +2016,82 @@ def _workbuddy_today_checkin_package():
         if created.date() != today:
             continue
         try:
-            size = int(p.get("CapacitySizePrecise") or p.get("CapacitySize") or 0)
+            if int(p.get("CapacitySizePrecise") or p.get("CapacitySize") or 0) == size:
+                return str(p.get("CycleEndTime") or "")
         except (TypeError, ValueError):
             continue
-        if size >= 50 and size > best_size:
-            best_size, best_end = size, str(p.get("CycleEndTime") or "")
-    return best_size, best_end
+    return ""
 
 
-def collect_workbuddy():
-    """CodeBuddy/WorkBuddy 每日签到，返回 {name, state, detail}。重复调用回 400/10001，不重复发放。"""
+def _collect_workbuddy_one(rec, primary=False):
+    """一个账号的每日签到（+ 猫猫旅行），返回 {name, state, detail}。重复调用回 400/10001，不重复发放。"""
+    key, acct, name = _workbuddy_ids(rec, primary)
+    label = magpie_account_label(rec) or "WorkBuddy"
+    gid = f"workbuddy-checkin-{acct + '-' if acct else ''}{datetime.now():%Y-%m-%d}"
     try:
-        code, resp = workbuddy_post("/billing/meter/daily-checkin")
+        code, resp = workbuddy_call(rec, "/billing/meter/daily-checkin")
     except RuntimeError as e:
-        inventory_add("codebuddy", "WorkBuddy", "/Applications/WorkBuddy.app",
+        inventory_add(key, name, "/Applications/WorkBuddy.app",
                       note=str(e), state_text=short_state(str(e)))
-        return {"name": "WorkBuddy", "state": "error", "detail": str(e)}
-    remain = inventory_workbuddy()   # 签到已发生在上面；快照在盘查函数里记，领完的数
+        return {"name": label, "state": "error", "detail": str(e)}
+    _inventory_workbuddy_one(rec, primary)   # 签到已发生在上面；快照在盘查函数里记，领完的数
     try:
-        travel = workbuddy_travel()
+        travel = workbuddy_travel(rec, acct)
     except Exception as e:      # 旅行是额外零头，坏了不能把签到整家打成失败
         travel = f"旅行异常（{e}）"
     if code == 200 and resp.get("code") == 0:
         data = resp.get("data") or {}
         credit = data.get("credit") or 0
         streak = data.get("streak_days")
-        log(f"[CodeBuddy] 签到成功 +{credit} 分（连续 {streak} 天）")
+        log(f"[CodeBuddy] {label} 签到成功 +{credit} 分（连续 {streak} 天）")
         grant = {"type": "grant", "service": "CodeBuddy", "amount": credit,
-                 "grant_id": f"workbuddy-checkin-{datetime.now():%Y-%m-%d}",
+                 "grant_id": gid,
                  "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
         # 签到返回里没有到期时间；刚发的包 CreateTime 是现在，拿它的 CycleEndTime 记账
         try:
-            fresh = [p for p in workbuddy_packages()
+            fresh = [p for p in workbuddy_packages(rec)
                      if (p.get("CreateTime") or 0) >= (time.time() - 180) * 1000]
             if fresh and fresh[0].get("CycleEndTime"):
                 grant["expires_at"] = f"{fresh[0]['CycleEndTime']}"
         except RuntimeError:
             pass
+        if acct:
+            grant["account"], grant["account_name"] = acct, label
         LEDGER_LINES.append(grant)
         suffix = f"，连续 {streak} 天" if streak else ""
-        return {"name": "WorkBuddy", "state": "claimed",
+        return {"name": label, "state": "claimed",
                 "detail": f"签到成功（+{credit} 分{suffix}）｜{travel}"}
     if resp.get("code") == 10001:
-        log("[CodeBuddy] 今日已签到")
+        log(f"[CodeBuddy] {label} 今日已签到")
         # 为什么补记：签到是幂等的，别的途径（另一台机器/客户端、或当天早些时候）签过了，
         # 这里只回「今天已签到」不给金额。不补记的话今日实领会一直显示 0。
-        # 金额不硬编：从名下资源包里找今天新建的那个签到包（周期约 30 天、当天建），
-        # 拿它的面值；找不到就只报已签、不记数（宁可不显示，也不编一个数）。
-        amount, expires = _workbuddy_today_checkin_package()
-        if amount > 0:
-            gid = f"workbuddy-checkin-{datetime.now():%Y-%m-%d}"
-            if not any(l.get("grant_id") == gid for l in LEDGER_LINES):
-                grant = {"type": "grant", "service": "CodeBuddy", "amount": amount,
-                         "grant_id": gid,
-                         "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-                         "note": "WorkBuddy 今日已签（别处签过），按当天新建的签到包补记"}
-                if expires:
-                    grant["expires_at"] = expires
-                LEDGER_LINES.append(grant)
-        return {"name": "WorkBuddy", "state": "already", "detail": f"今日已签到｜{travel}"}
-    return {"name": "WorkBuddy", "state": "error",
+        # 金额问 WorkBuddy 自己的签到状态（today_credit），不从资源包里猜——新账号当天还会建
+        # 赠送包，按「当天面值最大的包」猜会把 15000 的赠送记成签到；读不到就只报已签、不记数。
+        amount = _workbuddy_today_credit(rec)
+        if amount > 0 and not any(l.get("grant_id") == gid for l in LEDGER_LINES):
+            grant = {"type": "grant", "service": "CodeBuddy", "amount": amount,
+                     "grant_id": gid,
+                     "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                     "note": "WorkBuddy 今日已签（别处签过），按 WorkBuddy 自己报的今日签到分补记"}
+            expires = _workbuddy_package_end(rec, amount)
+            if expires:
+                grant["expires_at"] = expires
+            if acct:
+                grant["account"], grant["account_name"] = acct, label
+            LEDGER_LINES.append(grant)
+        return {"name": label, "state": "already", "detail": f"今日已签到｜{travel}"}
+    return {"name": label, "state": "error",
             "detail": f"签到失败（{str(resp.get('msg') or resp)[:80]}）"}
+
+
+def collect_workbuddy():
+    """Magpie 里每个 WorkBuddy 账号各签一次，汇总成一条 {name, state, detail}。"""
+    try:
+        recs = magpie_auth_all("workbuddy")
+    except RuntimeError as e:
+        return {"name": "WorkBuddy", "state": "error", "detail": str(e)}
+    return _merge_account_items("WorkBuddy", [_collect_workbuddy_one(rec, primary=(i == 0))
+                                              for i, rec in enumerate(recs)])
 
 
 # ---------------------------------------------------------------- 汇总
@@ -2452,6 +2362,12 @@ def magpie_provider(provider, ttl=5.0):
     return None
 
 
+def magpie_providers(provider, ttl=5.0):
+    """某家在 Magpie 额度接口里的全部记录（同一家接了多个账号就各有一条，按 user 区分）。"""
+    return [it for it in _magpie_quotas_data(ttl).get("data") or []
+            if isinstance(it, dict) and it.get("provider") == provider]
+
+
 def magpie_quota_windows(provider, ttl=5.0):
     """从 Magpie 的 /v1/magpie/quotas 取某家的全部窗口（只读本机接口，单轮短缓存合并重复请求）。"""
     rec = magpie_provider(provider, ttl)
@@ -2520,8 +2436,10 @@ def attach_recent_models(rows):
     recent = magpie_recent_models()
     for row in rows:
         best = None
+        rk = row.get("key") or ""
         for prov, keys in MAGPIE_PROVIDER_ROWS.items():
-            if row.get("key") in keys and prov in recent:
+            # 多账号行（lobsterai-<账号>）也归到同一个 provider，模型只按 provider 记
+            if (rk in keys or any(rk.startswith(k + "-") for k in keys)) and prov in recent:
                 cand = recent[prov]
                 if best is None or cand[2] > best[2]:
                     best = cand
@@ -3335,8 +3253,8 @@ def _lobsterai_request(rec, path, method="GET", body=None):
     return resp
 
 
-def record_lobsterai_grant(amount):
-    """记今天 LobsterAI 签到到账。grant_id 带日期，同一天只记一条。"""
+def record_lobsterai_grant(amount, rec=None, primary=True):
+    """记今天这个账号的 LobsterAI 签到到账。grant_id 带日期和账号，同一天同一账号只记一条。"""
     try:
         val = float(amount or 0)
     except (TypeError, ValueError):
@@ -3344,7 +3262,8 @@ def record_lobsterai_grant(amount):
     if val <= 0:
         return
     amt = int(val) if val.is_integer() else val
-    gid = f"lobsterai-{datetime.now():%Y-%m-%d}"
+    acct = "" if (primary or rec is None) else magpie_account_id(rec)
+    gid = f"lobsterai-{acct + '-' if acct else ''}{datetime.now():%Y-%m-%d}"
     if LEDGER_FILE.exists():
         for raw in LEDGER_FILE.read_text(encoding="utf-8").splitlines():
             try:
@@ -3354,21 +3273,19 @@ def record_lobsterai_grant(amount):
                 continue
     if any(line.get("grant_id") == gid for line in LEDGER_LINES):
         return
-    LEDGER_LINES.append({
-        "type": "grant", "service": "LobsterAI", "amount": amt, "unit": "分",
-        "grant_id": gid,
-        "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
-        "note": "LobsterAI 每日签到",
-    })
-    log(f"[LobsterAI] 签到入账 +{amt} 分")
+    line = {"type": "grant", "service": "LobsterAI", "amount": amt, "unit": "分",
+            "grant_id": gid,
+            "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+            "note": "LobsterAI 每日签到"}
+    if acct:
+        line["account"], line["account_name"] = acct, magpie_account_label(rec)
+    LEDGER_LINES.append(line)
+    log(f"[LobsterAI] 签到入账 +{amt} 分" + (f"（{line['account_name']}）" if acct else ""))
 
 
-def collect_lobsterai():
-    """LobsterAI 每日签到（只读 Magpie 凭据，走官方客户端活动 slot → context → check_in）。"""
-    try:
-        rec = magpie_auth("lobsterai")
-    except RuntimeError as e:
-        return {"name": "LobsterAI", "state": "error", "detail": str(e)}
+def _collect_lobsterai_one(rec, primary=True):
+    """一个账号的 LobsterAI 每日签到（只读 Magpie 凭据，走官方客户端活动 slot → context → check_in）。"""
+    label = magpie_account_label(rec) or "LobsterAI"
 
     def _load_context(act_code, rev):
         q = urllib.parse.urlencode({"keyfrom": LOBSTERAI_KEYFROM, "configRevision": rev})
@@ -3386,7 +3303,7 @@ def collect_lobsterai():
         st = ctx_data.get("state") if isinstance(ctx_data.get("state"), dict) else {}
         credit = st.get("claimedCredits") or st.get("rewardCredits") or 0
         streak = st.get("claimedDays")
-        record_lobsterai_grant(credit)
+        record_lobsterai_grant(credit, rec, primary)
         bits = []
         try:
             cval = float(credit)
@@ -3397,7 +3314,7 @@ def collect_lobsterai():
         if streak:
             bits.append(f"连签 {streak} 天")
         tail = f"（{'，'.join(bits)}）" if bits else ""
-        return {"name": "LobsterAI", "state": "already", "detail": f"今日已签到{tail}"}
+        return {"name": label, "state": "already", "detail": f"今日已签到{tail}"}
 
     try:
         slot_q = urllib.parse.urlencode({
@@ -3409,26 +3326,26 @@ def collect_lobsterai():
         })
         slot_resp = _lobsterai_request(rec, f"/api/client-activities/slot?{slot_q}")
         if slot_resp.get("code") == 51102:
-            return {"name": "LobsterAI", "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
+            return {"name": label, "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
         if slot_resp.get("code") != 0:
-            return {"name": "LobsterAI", "state": "error",
+            return {"name": label, "state": "error",
                     "detail": f"签到入口读不到（code={slot_resp.get('code')}）"}
         slot_data = slot_resp.get("data") if isinstance(slot_resp.get("data"), dict) else {}
         activity = slot_data.get("activity") if isinstance(slot_data.get("activity"), dict) else None
         act_type = str((activity or {}).get("activityType") or "")
         if (slot_data.get("slotState") != "available" or not activity
                 or (act_type and act_type != "daily_check_in")):
-            return {"name": "LobsterAI", "state": "idle", "detail": "今天没有可领取的签到活动"}
+            return {"name": label, "state": "idle", "detail": "今天没有可领取的签到活动"}
         act_code = str(activity.get("activityCode") or "").strip()
         if not act_code:
-            return {"name": "LobsterAI", "state": "idle", "detail": "今天没有可领取的签到活动"}
+            return {"name": label, "state": "idle", "detail": "今天没有可领取的签到活动"}
         revision = int(activity.get("configRevision") or 0)
         ctx = _load_context(act_code, revision)
         lifecycle = str(ctx.get("lifecycleState") or "")
         if lifecycle and lifecycle != "active":
-            return {"name": "LobsterAI", "state": "idle", "detail": "签到活动不在进行中"}
+            return {"name": label, "state": "idle", "detail": "签到活动不在进行中"}
         if ctx.get("loginRequired") and ctx.get("authenticated") is False:
-            return {"name": "LobsterAI", "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
+            return {"name": label, "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
         st = ctx.get("state") if isinstance(ctx.get("state"), dict) else {}
         if st.get("claimedToday") or st.get("completed"):
             return _already_result(ctx)
@@ -3449,7 +3366,7 @@ def collect_lobsterai():
                 new_st = new_ctx.get("state") if isinstance(new_ctx.get("state"), dict) else st
                 credit = result.get("creditsGranted") or new_st.get("claimedCredits") or 0
                 streak = result.get("claimedDays") or new_st.get("claimedDays")
-                record_lobsterai_grant(credit)
+                record_lobsterai_grant(credit, rec, primary)
                 _magpie_cache_clear()
                 bits = []
                 try:
@@ -3461,7 +3378,7 @@ def collect_lobsterai():
                 if streak:
                     bits.append(f"连签 {streak} 天")
                 tail = f"（{'，'.join(bits)}）" if bits else ""
-                return {"name": "LobsterAI", "state": "claimed", "detail": f"签到成功{tail}"}
+                return {"name": label, "state": "claimed", "detail": f"签到成功{tail}"}
             if code == 51104:
                 ctx2 = _load_context(act_code, cur_rev)
                 return _already_result(ctx2)
@@ -3473,33 +3390,43 @@ def collect_lobsterai():
                 cur_rev = int(ctx.get("configRevision") or cur_rev)
                 continue
             if code == 51101:
-                return {"name": "LobsterAI", "state": "idle", "detail": "签到活动不在进行中"}
+                return {"name": label, "state": "idle", "detail": "签到活动不在进行中"}
             if code == 51102:
-                return {"name": "LobsterAI", "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
+                return {"name": label, "state": "error", "detail": "LobsterAI 登录已过期，等 Magpie 刷新或重登"}
             msg = str(res.get("message") or res.get("msg") or "")[:60]
-            return {"name": "LobsterAI", "state": "error",
+            return {"name": label, "state": "error",
                     "detail": f"签到失败（code={code}{('：' + msg) if msg else ''}）"}
-        return {"name": "LobsterAI", "state": "error", "detail": "签到版本冲突，下一轮自动重试"}
+        return {"name": label, "state": "error", "detail": "签到版本冲突，下一轮自动重试"}
+    except RuntimeError as e:
+        return {"name": label, "state": "error", "detail": str(e)}
+
+
+def collect_lobsterai():
+    """Magpie 里每个 LobsterAI 账号各签一次，汇总成一条 {name, state, detail}。"""
+    try:
+        recs = magpie_auth_all("lobsterai")
     except RuntimeError as e:
         return {"name": "LobsterAI", "state": "error", "detail": str(e)}
+    return _merge_account_items("LobsterAI", [_collect_lobsterai_one(rec, primary=(i == 0))
+                                              for i, rec in enumerate(recs)])
 
 
-def inventory_lobsterai():
-    """LobsterAI 额度：取 Magpie /v1/magpie/quotas 里 provider=lobsterai 的同一份口径。"""
-    try:
-        rec = magpie_provider("lobsterai")
-    except Exception as e:
-        inventory_add("lobsterai", "LobsterAI", "",
-                      quota_known=False, note=f"读不到（Magpie 没在运行：{e}）"[:120],
-                      state_text="Magpie 没开")
+def _lobsterai_ids(rec, primary):
+    """(盘查行 key, 台账账号标识, 行名)。主账号保持原来的 key 和台账口径，多出来的账号各带自己的标识。"""
+    label = magpie_account_label(rec)
+    acct = "" if primary else magpie_account_id(rec)
+    return ("lobsterai" if primary else f"lobsterai-{acct}"), acct, (f"LobsterAI（{label}）" if label else "LobsterAI")
+
+
+def _inventory_lobsterai_one(rec, entry, primary=True):
+    """一个账号的额度行：entry 是 Magpie /v1/magpie/quotas 里这个账号那条，口径与 Magpie 卡片一致。"""
+    key, acct, name = _lobsterai_ids(rec, primary)
+    if not entry:
+        inventory_add(key, name, "", quota_known=False,
+                      note="读不到（Magpie 没给出这个账号的额度）", state_text="读不到")
         return
-    if not rec:
-        inventory_add("lobsterai", "LobsterAI", "",
-                      quota_known=False, note="读不到（Magpie 里还没登录 LobsterAI）",
-                      state_text="没登录")
-        return
-    windows = [w for w in (rec.get("windows") or []) if isinstance(w, dict)]
-    bal_text = str(rec.get("balance") or "")
+    windows = [w for w in (entry.get("windows") or []) if isinstance(w, dict)]
+    bal_text = str(entry.get("balance") or "")
     m = re.search(r"([\d,.]+)", bal_text)
     remaining = float(m.group(1).replace(",", "")) if m else None
     if remaining is None and windows:
@@ -3558,17 +3485,42 @@ def inventory_lobsterai():
         elif wdisp:
             bits.append(wdisp)
     if remaining is not None:
-        inventory_add("lobsterai", "LobsterAI", "",
+        inventory_add(key, name, "",
                       unit="分", total=total, remaining=remaining,
                       purchased=0 if total is not None else None,
                       gifted=total, used=used,
                       quota_known=False, expires=expires, expires_days=days,
                       note=" · ".join(bits))
-        LEDGER_LINES.append(_balance_line("LobsterAI", credits=remaining))
+        line = _balance_line("LobsterAI", credits=remaining)
+        if acct:
+            line["account"], line["account_name"] = acct, magpie_account_label(rec)
+        LEDGER_LINES.append(line)
     else:
-        inventory_add("lobsterai", "LobsterAI", "",
+        inventory_add(key, name, "",
                       quota_known=False, state_text="读不到",
                       note="Magpie 没给出 LobsterAI 余额 · " + " · ".join(bits))
+
+
+def inventory_lobsterai():
+    """LobsterAI 额度：Magpie 里每个账号一行，口径与 Magpie 卡片一致。"""
+    try:
+        recs = magpie_auth_all("lobsterai")
+    except RuntimeError as e:
+        inventory_add("lobsterai", "LobsterAI", "",
+                      quota_known=False, note=str(e), state_text="没登录")
+        return
+    try:
+        entries = magpie_providers("lobsterai")
+    except Exception as e:
+        for i, rec in enumerate(recs):
+            key, _, name = _lobsterai_ids(rec, i == 0)
+            inventory_add(key, name, "", quota_known=False,
+                          note=f"读不到（Magpie 没在运行：{e}）"[:120], state_text="Magpie 没开")
+        return
+    for i, rec in enumerate(recs):
+        label = magpie_account_label(rec)
+        entry = next((it for it in entries if str(it.get("user") or "") == label), None)
+        _inventory_lobsterai_one(rec, entry, primary=(i == 0))
 
 
 def inventory_opencode():
@@ -3662,6 +3614,43 @@ def magpie_auth(provider):
     if not isinstance(rec, dict) or not rec.get("access"):
         raise RuntimeError(f"Magpie 里没有 {provider} 的登录，先在 Magpie 里登录一次")
     return rec
+
+
+def magpie_auth_all(provider):
+    """Magpie 里这一家的全部登录记录（只读）。主账号的键就是 provider，多出来的账号是 provider#<后缀>。"""
+    if not MAGPIE_AUTH.exists():
+        raise RuntimeError("没找到 Magpie 的登录记录，先在 Magpie 里登录一次")
+    try:
+        data = json.loads(MAGPIE_AUTH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Magpie 登录记录读不了（{e}）")
+    recs = []
+    for key in [provider] + [k for k in data if k.startswith(provider + "#")]:
+        rec = data.get(key)
+        if isinstance(rec, dict) and rec.get("access"):
+            recs.append(rec)
+    if not recs:
+        raise RuntimeError(f"Magpie 里没有 {provider} 的登录，先在 Magpie 里登录一次")
+    return recs
+
+
+def magpie_account_id(rec):
+    """账号的稳定短标识（uid 的 sha1 前 8 位）：盘查行 key 和台账分账号都靠它。"""
+    return hashlib.sha1(str(rec.get("uid") or rec.get("accountId") or "").encode()).hexdigest()[:8]
+
+
+def magpie_account_label(rec):
+    """账号在菜单里的名字：Magpie 存的就是打码后的手机号或昵称。"""
+    return str(rec.get("accountId") or rec.get("name") or "").strip()
+
+
+def _merge_account_items(name, results):
+    """同一家多个账号的结果并成一条 {name, state, detail}：有真失败就报 error，明细里写清谁怎么样。"""
+    states = [r["state"] for r in results]
+    state = "error" if "error" in states else next(
+        (s for s in ("claimed", "already", "idle", "none") if s in states), "none")
+    return {"name": name, "state": state,
+            "detail": "；".join(f"{r['name']} {r['detail']}" for r in results)}
 
 
 def magpie_access_left(rec):
@@ -4907,7 +4896,7 @@ def credentials_health():
     只报 Qoder 导入账号（约一个月过期）。**2026-11-25 起自动续期**（maintain_qoder_credentials）：
     桌面端账号从登录文件同步，其余账号走 deviceToken/refresh，正常不需要人工重导；
     只有桌面端登录文件读不到（钥匙串没授权）或 refreshToken 也作废时，才提示一次人工动作。
-    MiniMax / Kimi 的短时效 access token 由客户端自动续期，CodeBuddy 由脚本自动续期，
+    MiniMax / Kimi 的短时效 access token 由客户端自动续期，WorkBuddy 的由 Magpie 续期，
     拿它们的到期时间做提醒会变成误报，所以一律不预测。函数只读 expiresAt，返回值不含任何 token。"""
     out = []
     try:
@@ -5026,9 +5015,20 @@ def write_inventory(campaigns=None, free_models=None):
         if not svc and key.startswith("qoder-"):
             svc = "Qoder"
             uid8 = uid8 or key.split("-", 1)[1]
+        # 多账号行（lobsterai-<账号> / codebuddy-<账号>）只算自己那本账；家族本体行要把
+        # 其它账号的入账减掉，剩下的才是它自己的（历史老行没带 account，本来就是它的）
+        acct = ""
+        if not svc and key.split("-", 1)[0] in ("lobsterai", "codebuddy") and "-" in key:
+            acct = key.split("-", 1)[1]
+            svc = LEDGER_NAMES[key.split("-", 1)[0]]
         if row["claimed"] is None and svc:
             if key.startswith("qoder-") and uid8:
                 total = granted_by_acct.get((svc, uid8))
+            elif acct:
+                total = granted_by_acct.get((svc, acct))
+            elif svc in ("LobsterAI", "CodeBuddy"):
+                total = granted.get(svc, 0) - sum(v for (s, a), v in granted_by_acct.items()
+                                                   if s == svc and a)
             else:
                 total = granted.get(svc)
             row["claimed"] = total if total else None
@@ -5036,8 +5036,14 @@ def write_inventory(campaigns=None, free_models=None):
         # 那是台账里别的账号的日期，挂上去会让人以为这行也有余额
         status_only = row.get("quota_known") is False and row.get("total") is None and row.get("remaining") is None
         if not row.get("expires") and not status_only:
-            hit = (expiry_by_acct.get((svc, uid8)) if (key.startswith("qoder-") and uid8)
-                   else expiry.get(svc)) if svc else None
+            if not svc:
+                hit = None
+            elif key.startswith("qoder-") and uid8:
+                hit = expiry_by_acct.get((svc, uid8))
+            elif acct:
+                hit = expiry_by_acct.get((svc, acct))
+            else:
+                hit = expiry.get(svc)
             if hit:
                 local_exp = hit[1].astimezone()
                 row["expires"] = f"最早 {_cn_date(f'{local_exp:%Y-%m-%d %H:%M}')} 到期"
@@ -5367,18 +5373,6 @@ if __name__ == "__main__":
             sys.exit(1)
         print(("已经是这个账号了：" if r.get("already") else "切换成功：") + r["name"]
               + ("" if r.get("already") else f"｜重新打开 Qoder 就生效｜原文件备份：{r['backup']}"))
-        sys.exit(0)
-    if "--seed-workbuddy" in sys.argv:
-        # 把当前客户端的链强制续期一次并落盘成「自持凭据」，之后即使卸载 CodeBuddy CN 也能继续领。
-        # 注意：refresh token 是一次性的，这一步会让 CodeBuddy CN 手里那条旧链失效。
-        try:
-            fresh = _wb_refresh(_wb_chain())
-        except Exception as e:
-            print(f"写入自持凭据失败：{e}", file=sys.stderr)
-            sys.exit(1)
-        until = (f"{datetime.fromtimestamp(fresh['expiresAt'] / 1000):%Y-%m-%d %H:%M}"
-                 if fresh.get("expiresAt") else "未知")
-        print(f"已写入自持凭据 {WB_STORE.name}（访问令牌有效期到 {until}）；以后不再依赖 CodeBuddy CN。")
         sys.exit(0)
     if "--balance-all" in sys.argv:
         # 菜单栏后台刷新用：没打开任何一家时也要实时读，一个进程把所有家读一遍
