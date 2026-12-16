@@ -50,8 +50,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${BUILD}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
-  <!-- 用 macOS 27 SDK 编译的 App 默认拿到磨砂半透明的「玻璃」菜单，跟系统其它灰色
-       不透明菜单不一致、文字也难读。这个开关让本 App 沿用系统原生的不透明菜单外观。 -->
+  <!-- UIDesignRequiresCompatibility 在 macOS 26 能让 App 退回不透明菜单；macOS 27 起
+       Liquid Glass 强制生效、这个开关被系统忽略，磨砂菜单只能靠系统「辅助功能 → 显示 →
+       减少透明度」关掉。保留它只为老系统兼容，别指望它在 27 上起作用。 -->
   <key>UIDesignRequiresCompatibility</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
