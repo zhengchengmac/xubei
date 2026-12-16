@@ -785,6 +785,11 @@ let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", 
 /// 盘查里可能一家几个账号分多行的家族（家族本体 key）：有两行以上就收进一个子菜单。
 let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]
 
+/// 主区座次（方案 A，2026-12-16 定稿）：多账号家在前，单账号家按这个顺序排；
+/// 没点名的家按剩余从少到多跟在后面。
+let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",
+                            "minimax", "autoclaw", "doubao", "msmoli", "kimi", "codearts"]
+
 /// 家族父行的显示名：取该家第一行的名字，去掉「（账号）」后缀。
 func familyName(_ base: String, apps: [InvApp]) -> String {
     if let a = apps.first(where: { appFamily($0.key).0 == base }) {
@@ -1044,14 +1049,24 @@ func splitApps(_ apps: [InvApp]) -> (active: [InvApp], dead: [InvApp]) {
             active.append(a)
         }
     }
-    // 主区顺序：Qoder 各账号置顶，其余按剩余积分从少到多（2026-11-24 使用者要求「倒数排列」，快用完的排前面）
-    let qoderRows = active.filter { appFamily($0.key).0 == "qoder" }
-    let others = active.filter { appFamily($0.key).0 != "qoder" }.sorted {
+    // 主区座次固定成方案 A（2026-12-16 使用者要求「跟方案 A 一模一样」，不再按剩余从少到多）：
+    // 多账号家在前（Qoder → Trae → WorkBuddy → 小浣熊 → LobsterAI），
+    // 单账号家按 MiniMax → AutoClaw → 豆包 → 魔搭 → Kimi → CodeArts；
+    // 没点名的家按剩余从少到多跟在后面，失效区照旧沉底。
+    var ordered: [InvApp] = []
+    var seated: Set<String> = []
+    for seat in MENU_SEATS {
+        let rows = active.filter { appFamily($0.key).0 == seat }
+        if rows.isEmpty { continue }
+        ordered.append(contentsOf: rows)
+        seated.formUnion(rows.map { $0.key })
+    }
+    let rest = active.filter { !seated.contains($0.key) }.sorted {
         let ra = $0.remaining ?? Double.greatestFiniteMagnitude
         let rb = $1.remaining ?? Double.greatestFiniteMagnitude
         return ra == rb ? $0.key < $1.key : ra < rb
     }
-    active = qoderRows + others
+    active = ordered + rest
     // 主对象置顶：Qoder 桌面端正在用的那一行排在家族最前，别让另一账号抢在上面
     if let keep, let i = active.firstIndex(where: { $0.key == keep }), i > 0 {
         active.insert(active.remove(at: i), at: 0)
@@ -1292,36 +1307,36 @@ final class ProgressBarView: NSView {
     }
 }
 
-/// 多账号家族的父行：家名 + 「n 个账号」+ 最紧张账号的剩余，点开子菜单看各账号。
+/// 多账号家族的父行（方案 A 单行式）：图标 + 家名 … 剩 X 分  n 账号 ▸，点开子菜单看各账号。
 final class FamilyRow: NSView {
     private let valueLabel: NSTextField
 
-    init(name: String, count: Int, value: String, width: CGFloat) {
-        let label = NSTextField(labelWithString: name)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.frame = NSRect(x: GRID_TEXT_X, y: 25, width: 150, height: 18)
-
-        let countLabel = NSTextField(labelWithString: "\(count) 个账号 ▸")
-        countLabel.font = .systemFont(ofSize: 11)
-        countLabel.textColor = .secondaryLabelColor
-        countLabel.frame = NSRect(x: GRID_TEXT_X + 152, y: 27, width: 84, height: 15)
-
+    init(name: String, count: Int, value: String, iconPath: String?, width: CGFloat) {
         let val = NSTextField(labelWithString: value)
         val.font = .systemFont(ofSize: 12, weight: .medium)
         val.alignment = .right
-        val.frame = NSRect(x: width - 190, y: 25, width: 174, height: 18)
+        val.frame = NSRect(x: width - GRID_RIGHT - 200, y: 6, width: 122, height: 17)
 
-        let sub = NSTextField(labelWithString: "点开看各账号")
-        sub.font = .systemFont(ofSize: 11)
-        sub.textColor = .tertiaryLabelColor
-        sub.frame = NSRect(x: GRID_TEXT_X, y: 5, width: 200, height: 14)
+        let countLabel = NSTextField(labelWithString: "\(count) 账号 ▸")
+        countLabel.font = .systemFont(ofSize: 11)
+        countLabel.textColor = .secondaryLabelColor
+        countLabel.alignment = .right
+        countLabel.frame = NSRect(x: width - GRID_RIGHT - 72, y: 8, width: 72, height: 14)
 
         self.valueLabel = val
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 30))
+
+        if let path = iconPath, let icon = appIcon(path) {
+            let iv = NSImageView(frame: NSRect(x: GRID_ICON_X, y: 6, width: 18, height: 18))
+            iv.image = icon
+            addSubview(iv)
+        }
+        let label = NSTextField(labelWithString: name)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.frame = NSRect(x: GRID_TEXT_X, y: 6, width: 170, height: 17)
         addSubview(label)
-        addSubview(countLabel)
         addSubview(val)
-        addSubview(sub)
+        addSubview(countLabel)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -2322,7 +2337,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let value = vals.isEmpty ? "" : "剩 \(fmtAmount(vals.min()!)) \(unit)"
                         let parent = NSMenuItem()
                         parent.title = fname
-                        let familyRow = FamilyRow(name: fname, count: sibs.count, value: value, width: rowW)
+                        let familyRow = FamilyRow(name: fname, count: sibs.count, value: value,
+                                                  iconPath: sibs.first?.app, width: rowW)
                         familyViews[base] = familyRow
                         parent.view = familyRow
                         let sub = NSMenu(title: fname)

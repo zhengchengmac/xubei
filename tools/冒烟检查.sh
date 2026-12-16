@@ -440,12 +440,13 @@ fi
 if grep -Fq 'for base in ["zcode", "qoder", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
    grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]' Sources/main.swift && \
    grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
+   grep -Fq 'let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",' Sources/main.swift && \
    grep -Fq 'final class FamilyRow' Sources/main.swift && \
    grep -Fq 'multiAccounts[service' Sources/main.swift && \
    grep -Fq 'MULTI_ACCOUNT_SERVICES.contains(svc)' Sources/main.swift; then
-  ok "菜单栏按账号分行，多账号家收进子菜单（今日实领与消耗各算各的）"
+  ok "菜单栏按方案 A 座次 + 多账号家收进子菜单（今日实领与消耗各算各的）"
 else
-  bad "菜单栏没认多账号家族，或没做「折叠分组」——两行会显示同一份今日实领，消耗也会混成一个序列"
+  bad "菜单栏座次或分组没按方案 A 实现"
 fi
 
 # ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，
