@@ -244,7 +244,7 @@ func isExpiringSoon(_ app: InvApp) -> Bool {
 /// 台账里的服务名 → 菜单里那一行的 key。带 expires_at 的 grant 才能进到期看板；
 /// 现在写 expires_at 的家有 Qoder / MiniMax / CodeBuddy(WorkBuddy)，别家如实不带分数。
 let LEDGER_SERVICE_KEY: [String: String] = ["Qoder": "qoder", "MiniMax": "minimax", "CodeBuddy": "codebuddy",
-                                           "ModelScope": "msmoli", "LobsterAI": "lobsterai"]
+                                           "ModelScope": "msmoli", "LobsterAI": "lobsterai", "DuMate": "dumate"]
 /// 台账里所有还没过期的 grant，按到期时间从早到晚。到期行、小字和悬停提示都从这一份算
 func upcomingExpiries(_ ledger: [LedgerLine], now: Date) -> [Expiry] {
     // 只收「分」：到期看板的小字写的是「N 分到期」，StepCode 的 credits 混进来会读成 2 亿「分」
@@ -588,7 +588,7 @@ func compose(snapshot: Status?, running: Bool, ledger: [LedgerLine],
     }
 
     var burnLines: [String] = []
-    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode", "ModelScope", "LobsterAI"] {
+    for svc in ["Qoder", "Trae", "MiniMax", "CodeBuddy", "AutoClaw", "CodeArts", "Doubao", "Marvis", "Raccoon", "StepCode", "ModelScope", "LobsterAI", "DuMate"] {
         // 单位按这家自己的来：Marvis 是 token、DeepSeek 是元，写死「分」会误导
         let unit = unitForService(svc, apps: apps)
         for group in snapshotGroups(svc) {
@@ -770,14 +770,14 @@ func campaignIsFresh(_ c: Campaign, now: Date) -> Bool {
 }
 
 /// 折叠区（已失效 / 读不到）的固定排序；主区只把 Qoder 置顶，其余按剩余积分从少到多。
-let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "msmoli", "lobsterai", "kimi",
+let APP_PRIORITY = ["qoder", "minimax", "codebuddy", "autoclaw", "codearts", "marvis", "raccoon", "stepcode", "msmoli", "lobsterai", "dumate", "kimi",
                     "zcode", "deepseek", "trae", "doubao", "opencode"]
 
 /// 一家可能有几行，用「家族-后缀」当 key：zcode-0 / zcode-1、qoder-<账号尾号>、qoder-hint，
-/// 以及多账号的 codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号>。
+/// 以及多账号的 codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / dumate-<账号>。
 /// 返回 (家族, 家族内序号)，非数字后缀排在家族末尾（9），家族本体是 -1。
 func appFamily(_ key: String) -> (String, Int) {
-    for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon"] {
+    for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"] {
         if key == base { return (base, -1) }
         if key.hasPrefix(base + "-") {
             return (base, Int(key.dropFirst(base.count + 1)) ?? 9)
@@ -787,15 +787,15 @@ func appFamily(_ key: String) -> (String, Int) {
 }
 
 /// 一家多个账号的家：盘查行 key 是「家族-账号」，今日实领和消耗行按账号各算各的。
-let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]
+let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae", "DuMate"]
 
 /// 盘查里可能一家几个账号分多行的家族（家族本体 key）：有两行以上就收进一个子菜单。
-let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]
+let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"]
 
 /// 主区座次（方案 A，2026-12-16 定稿）：多账号家在前，单账号家按这个顺序排；
 /// 没点名的家按剩余从少到多跟在后面。
 let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",
-                            "minimax", "autoclaw", "doubao", "msmoli", "kimi", "codearts"]
+                            "minimax", "autoclaw", "doubao", "msmoli", "dumate", "kimi", "codearts"]
 
 /// 家族父行的显示名：取该家第一行的名字，去掉「（账号）」后缀。
 func familyName(_ base: String, apps: [InvApp]) -> String {
@@ -822,6 +822,7 @@ func serviceDisplayName(_ svc: String, apps: [InvApp] = []) -> String {
     case "Doubao": return "豆包工作"
     case "Raccoon": return "商汤小浣熊"
     case "ModelScope": return "魔搭社区"
+    case "DuMate": return "百度搭子"
     default: return svc    }
 }
 
@@ -881,7 +882,7 @@ func withTodayClaimed(_ apps: [InvApp], ledger: [LedgerLine], now: Date) -> [Inv
                         "minimax": "MiniMax", "codebuddy": "CodeBuddy",
                         "autoclaw": "AutoClaw", "codearts": "CodeArts", "doubao": "Doubao",
                         "marvis": "Marvis", "raccoon": "Raccoon", "stepcode": "StepCode",
-                        "msmoli": "ModelScope", "lobsterai": "LobsterAI"]
+                        "msmoli": "ModelScope", "lobsterai": "LobsterAI", "dumate": "DuMate"]
     return apps.map { app in
         var row = app
         let family = appFamily(app.key).0

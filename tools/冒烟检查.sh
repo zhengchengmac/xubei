@@ -456,12 +456,12 @@ else
   bad "WorkBuddy 仍在自己续期，或没走 Magpie 凭据——refresh token 一次性，会把 Magpie 踢下线"
 fi
 
-# ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> 归到各自家族，
+# ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> / dumate-<账号> 归到各自家族，
 #    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组），
 #    父行同样展示合计今日实领，不把多账号家的今日实领藏进子菜单
-if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
-   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]' Sources/main.swift && \
-   grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
+if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"]' Sources/main.swift && \
+   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae", "DuMate"]' Sources/main.swift && \
+   grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"]' Sources/main.swift && \
    grep -Fq 'let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",' Sources/main.swift && \
    grep -Fq 'func familyAggregate' Sources/main.swift && \
    grep -Fq 'agg.today_claimed = sibs.reduce(0.0)' Sources/main.swift && \
@@ -488,10 +488,26 @@ fi
 if [ -f xubei/registry.py ] && \
    grep -Fq "def discover_providers" xubei/registry.py && \
    grep -Fq "def register_provider" xubei/registry.py && \
-   [ "$(find xubei/providers -maxdepth 1 -name '*.py' ! -name '__init__.py' | wc -l | tr -d ' ')" -ge 16 ]; then
-  ok "模块化插件注册架构完整（xubei/registry.py + 16 个独立 provider 插件）"
+   [ "$(find xubei/providers -maxdepth 1 -name '*.py' ! -name '__init__.py' | wc -l | tr -d ' ')" -ge 17 ]; then
+  ok "模块化插件注册架构完整（xubei/registry.py + 17 个独立 provider 插件）"
 else
   bad "模块化插件注册架构不完整"
+fi
+
+# ㊳ 百度搭子（DuMate）：只读 Magpie Cookie，先查 loginBonusInfo，未签才 POST loginBonus，额度取 Magpie 同份
+if py_hasf "def collect_dumate" && \
+   py_hasf "def inventory_dumate" && \
+   py_hasf 'magpie_auth_all("dumate")' && \
+   py_hasf '/api/dumate/points/loginBonusInfo' && \
+   py_hasf '/api/dumate/points/loginBonus' && \
+   py_hasf 'collect=collect_dumate' && \
+   py_hasf 'inventory=inventory_dumate' && \
+   [ -f 图标资源/dumate.png ] && \
+   grep -Fq '"DuMate": "dumate"' Sources/main.swift && \
+   grep -Fq '"DuMate": return "百度搭子"' Sources/main.swift; then
+  ok "百度搭子 DuMate 签到与额度盘查接入（只读 Magpie Cookie，先查后签）"
+else
+  bad "百度搭子 DuMate 签到或额度盘查接入缺失"
 fi
 
 if [ "$FAIL" -eq 0 ]; then

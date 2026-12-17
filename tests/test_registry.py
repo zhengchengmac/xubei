@@ -12,7 +12,7 @@ from xubei import core, registry, runner
 EXPECTED_PROVIDERS = [
     "qoder", "trae", "minimax", "codebuddy", "kimi", "doubao",
     "opencode", "zcode", "deepseek", "autoclaw", "codearts",
-    "marvis", "raccoon", "stepcode", "msmoli", "lobsterai",
+    "marvis", "raccoon", "stepcode", "msmoli", "lobsterai", "dumate",
 ]
 
 EXPECTED_LEDGER_KEYS = {
@@ -26,6 +26,7 @@ EXPECTED_LEDGER_KEYS = {
     "marvis": "Marvis",
     "raccoon": "Raccoon",
     "lobsterai": "LobsterAI",
+    "dumate": "DuMate",
 }
 
 
@@ -39,14 +40,14 @@ def test_discover_providers_loads_all_16_plugins_in_order():
 
 
 def test_multi_account_and_readonly_metadata():
-    assert registry.get_multi_account_keys() == {"trae", "codebuddy", "raccoon", "lobsterai"}
-    assert registry.get_multi_account_services() == {"Trae", "CodeBuddy", "Raccoon", "LobsterAI"}
+    assert registry.get_multi_account_keys() == {"trae", "codebuddy", "raccoon", "lobsterai", "dumate"}
+    assert registry.get_multi_account_services() == {"Trae", "CodeBuddy", "Raccoon", "LobsterAI", "DuMate"}
     # 只读平台不得有 collect 回调
     for key in ("kimi", "opencode", "zcode", "deepseek", "marvis", "msmoli"):
         spec = registry.get_provider(key)
         assert spec is not None and spec.collect is None
     # 支持签到的平台都必须有 collect 回调
-    for key in ("qoder", "trae", "minimax", "codebuddy", "autoclaw", "codearts", "doubao", "raccoon", "stepcode", "lobsterai"):
+    for key in ("qoder", "trae", "minimax", "codebuddy", "autoclaw", "codearts", "doubao", "raccoon", "stepcode", "lobsterai", "dumate"):
         spec = registry.get_provider(key)
         assert spec is not None and callable(spec.collect)
 
