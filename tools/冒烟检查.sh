@@ -22,10 +22,12 @@ fi
 FAIL=0
 ok()  { echo "  [OK] $1"; }
 bad() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+py_has()  { grep -rq "$1" 领积分.py xubei; }
+py_hasf() { grep -rFq "$1" 领积分.py xubei; }
 
 echo "【续杯 冒烟检查】$(date '+%Y-%m-%d %H:%M:%S')"
 
-# ① Python 主程序与守卫脚本语法（只 compile，不执行、不写 __pycache__）
+# ① Python 主程序、xubei 模块包与守卫脚本语法（只 compile，不执行、不写 __pycache__）
 for pf in 领积分.py tools/守卫.py; do
   if [ -f "$pf" ]; then
     if "$PY" - "$pf" <<'PY'
@@ -42,6 +44,22 @@ PY
     bad "缺 $pf"
   fi
 done
+if [ -d xubei ]; then
+  if "$PY" - <<'PY'
+from pathlib import Path
+files = sorted(Path("xubei").rglob("*.py"))
+assert files, "xubei 目录下没有 .py 文件"
+for p in files:
+    compile(p.read_text(encoding="utf-8"), str(p), "exec")
+PY
+  then
+    ok "xubei/ 模块包全部语法通过（$(find xubei -name '*.py' | wc -l | tr -d ' ') 个文件）"
+  else
+    bad "xubei/ 模块包存在语法错误"
+  fi
+else
+  bad "缺 xubei/ 目录"
+fi
 
 # ② Swift 菜单栏主程序语法与类型检查（-typecheck 不产出二进制、不签名）
 if [ -f Sources/main.swift ]; then
@@ -73,12 +91,12 @@ if [ -f com.eric.agent-points.plist ]; then
 fi
 
 # ⑤ 没装 QoderWake 时 Qoder 仍走直连正常路径；凭据能自己续期
-if grep -q "def wake_available" 领积分.py && \
-   grep -q "def collect_qoder_direct_only" 领积分.py && \
-   grep -q "def qoder_direct_verdict" 领积分.py && \
-   grep -q "def maintain_qoder_credentials" 领积分.py && \
-   grep -q "def qoder_token_refresh" 领积分.py && \
-   grep -q "if not wake_available():" 领积分.py; then
+if py_has "def wake_available" && \
+   py_has "def collect_qoder_direct_only" && \
+   py_has "def qoder_direct_verdict" && \
+   py_has "def maintain_qoder_credentials" && \
+   py_has "def qoder_token_refresh" && \
+   py_has "if not wake_available():"; then
   ok "无 QoderWake 的直连正常路径在，Qoder 凭据自维护在"
 else
   bad "无 QoderWake 的直连正常路径或凭据自维护缺失"
@@ -108,8 +126,8 @@ fi
 
 # ⑧ ZCode 双模型只显示「当前在用」的那个（2026-11-26 使用者切到 5.3-Flash 后，菜单栏还显示 5.4 的 0%）
 #    采集器按最近任务的模型给那行标 current，App 用 zcodePrimary 选行；读不到才回退「更紧张的那个」
-if grep -q "def zcode_current_model" 领积分.py && \
-   grep -q "current=is_current" 领积分.py && \
+if py_has "def zcode_current_model" && \
+   py_has "current=is_current" && \
    grep -q "func zcodePrimary" Sources/main.swift && \
    grep -q "func statusRows" Sources/main.swift && \
    grep -q "func quotaTitle" Sources/main.swift && \
@@ -121,8 +139,8 @@ fi
 
 # ⑨ 没打开任何受支持 App 时也要实时读额度：后台 60 秒整轮刷一次（2026-11-27）
 #    额度是接口读的，App 没开也照扣；只靠每天 3 次定时轮会晚几小时才发现被消耗
-if grep -Fq 'if "--balance-all" in sys.argv' 领积分.py && \
-   grep -Fq "def refresh_balance(keys)" 领积分.py && \
+if py_hasf 'if "--balance-all" in' && \
+   py_hasf "def refresh_balance(keys)" && \
    grep -Fq "func refreshBalanceAll()" Sources/main.swift && \
    grep -Fq 'runBalanceTask(["--balance-all"])' Sources/main.swift && \
    grep -Fq '>= 60' Sources/main.swift; then
@@ -132,12 +150,12 @@ else
 fi
 
 # ⑩ AutoClaw / CodeArts 只读 Magpie 已存凭据，不许自己登录或刷新（一次性 refresh token 会互相踢下线）
-if grep -Fq "def collect_autoclaw" 领积分.py && \
-   grep -Fq "def collect_codearts" 领积分.py && \
-   grep -Fq "def magpie_auth" 领积分.py && \
-   ! grep -Fq "refreshShared" 领积分.py && \
-   grep -Fq '"autoclaw": inventory_autoclaw' 领积分.py && \
-   grep -Fq '"codearts": inventory_codearts' 领积分.py; then
+if py_hasf "def collect_autoclaw" && \
+   py_hasf "def collect_codearts" && \
+   py_hasf "def magpie_auth" && \
+   ! py_hasf "refreshShared" && \
+   py_hasf 'inventory=inventory_autoclaw' && \
+   py_hasf 'inventory=inventory_codearts'; then
   ok "AutoClaw / CodeArts 走 Magpie 已存凭据（不登录、不刷新令牌）"
 else
   bad "AutoClaw / CodeArts 采集器缺失，或出现了自己刷新令牌的代码"
@@ -146,15 +164,15 @@ fi
 # ⑪ 豆包自动签到（2026-12-08 起）：活动只放行 PC 客户端指纹，所以用 Magpie 保管库的 Cookie +
 #    桌面端参数（device_platform=desktop）直连代签，不带 a_bogus 也能过。三层安全闸必须都在：
 #    先只读查状态、已签绝不写、未签才签一次且失败不重试（代签失败会作废当天额度）。
-if grep -Fq "def collect_doubao" 领积分.py && \
-   grep -Fq "def _doubao_signin_state" 领积分.py && \
-   grep -Fq "def _doubao_vault_credential" 领积分.py && \
-   grep -Fq '"doubao_device_platform": "desktop"' 领积分.py && \
-   grep -Fq 'if st.get("claimed"):' 领积分.py && \
-   grep -Fq 'if not st.get("claimable"):' 领积分.py && \
-   grep -Fq 'if _doubao_attempted_today():' 领积分.py && \
-   grep -Fq '/alice/ug/campaign/landing/checkin' 领积分.py && \
-   grep -Fq 'items.append(collect_doubao())' 领积分.py && \
+if py_hasf "def collect_doubao" && \
+   py_hasf "def _doubao_signin_state" && \
+   py_hasf "def _doubao_vault_credential" && \
+   py_hasf '"doubao_device_platform": "desktop"' && \
+   py_hasf 'if st.get("claimed"):' && \
+   py_hasf 'if not st.get("claimable"):' && \
+   py_hasf 'if _doubao_attempted_today():' && \
+   py_hasf '/alice/ug/campaign/landing/checkin' && \
+   py_hasf 'collect=collect_doubao' && \
    grep -Fq '"Doubao": return "豆包工作"' Sources/main.swift; then
   ok "豆包自动签到（桌面端指纹直连）：先查后签、已签不写、一天只签一次不重试"
 else
@@ -163,11 +181,11 @@ fi
 
 # ⑫ 豆包签到到账记进台账（今日实领靠它显示）。金额优先用服务端实发，兜底周一 400、其余 200；
 #    grant_id 带日期，同一天只记一条。
-if grep -Fq "def record_doubao_grant" 领积分.py && \
-   grep -Fq "if signed:" 领积分.py && \
-   grep -Fq "record_doubao_grant()" 领积分.py && \
-   grep -Fq 'now.isoweekday() == 1 else 200' 领积分.py && \
-   grep -Fq 'gid = f"doubao-{day}"' 领积分.py; then
+if py_hasf "def record_doubao_grant" && \
+   py_hasf "if signed:" && \
+   py_hasf "record_doubao_grant()" && \
+   py_hasf 'now.isoweekday() == 1 else 200' && \
+   py_hasf 'gid = f"doubao-{day}"'; then
   ok "豆包签到后自动记当日奖励（服务端实发优先，兜底周一 400 / 其余 200，同日一条）"
 else
   bad "豆包签到入账逻辑缺失，今日实领会一直显示 0"
@@ -177,11 +195,13 @@ fi
 #    落盘后还要清空内存，后面 write_status 再刷一次不能把同一批写两遍。
 if "$PY" - <<'PY'
 from pathlib import Path
-s = Path("领积分.py").read_text(encoding="utf-8")
-flush = s[s.index("def _flush_ledger_lines"):s.index("# ---------------------------------------------------------------- Kimi")]
-main = s[s.index("def main():"):]
+core_s = Path("xubei/core.py").read_text(encoding="utf-8")
+runner_s = Path("xubei/runner.py").read_text(encoding="utf-8")
+flush = core_s[core_s.index("def _flush_ledger_lines"):]
+flush = flush[:flush.index("\ndef ", 1)] if "\ndef " in flush[1:] else flush
+main = runner_s[runner_s.index("def main():"):]
 assert "LEDGER_LINES.clear()" in flush, "落盘后没有清空内存，会重复写"
-assert main.index("_flush_ledger_lines()") < main.index("inventory_kimi()"), "领取结果没有在余额盘查前落盘"
+assert main.index("_flush_ledger_lines()") < main.index("get_inventory_providers"), "领取结果没有在余额盘查前落盘"
 PY
 then
   ok "领取结果先落盘、落盘后清空内存（盘查再崩也不丢已领积分）"
@@ -200,8 +220,8 @@ fi
 
 # ⑮ 正在消耗的整行闪烁：图标 + 名称 + 数值同步闪，相位挂全局时钟（行重建不归零）；
 #    前台那家正在消耗时菜单栏图标也同步闪。数据过期 120 秒自动停。
-if grep -Fq "def _recent_burn_ratio" 领积分.py && \
-   grep -Fq 'new["burn_ratio"] = burn' 领积分.py && \
+if py_hasf "def _recent_burn_ratio" && \
+   py_hasf 'new["burn_ratio"] = burn' && \
    grep -Fq "func isBurning" Sources/main.swift && \
    grep -Fq "func blinkPeriod" Sources/main.swift && \
    grep -Fq "func blinkPhase" Sources/main.swift && \
@@ -218,11 +238,11 @@ fi
 
 # ⑯ AutoClaw 活跃奖励：user-info 触发必须带官方桌面端指纹；活动流水只认 campaign 钱包，
 #    任务签到（annual 钱包）的 200 由独立的 grant_id 记账，不会在活动流水里重复入账。
-if grep -Fq "def _autoclaw_active_call" 领积分.py && \
-   grep -Fq '"X-Channel": "AutoClaw20"' 领积分.py && \
-   grep -Fq 'AutoClaw/2.2.0 (win-x64)' 领积分.py && \
-   grep -Fq 'e.get("wallet_scope") != "campaign"' 领积分.py && \
-   grep -Fq 'f"autoclaw-ledger-{e' 领积分.py; then
+if py_hasf "def _autoclaw_active_call" && \
+   py_hasf '"X-Channel": "AutoClaw20"' && \
+   py_hasf 'AutoClaw/2.2.0 (win-x64)' && \
+   py_hasf 'e.get("wallet_scope") != "campaign"' && \
+   py_hasf 'f"autoclaw-ledger-{e'; then
   ok "AutoClaw 登录活跃奖励带官方指纹触发，campaign 流水去重入账"
 else
   bad "AutoClaw 活跃奖励触发或去重缺失：指纹不对不发奖励，annual 流水会重复记账"
@@ -239,9 +259,9 @@ else
 fi
 
 # ⑱ AutoClaw 百分比用「本轮峰值」做分母；行内“最近模型/模型”来自 Magpie affinity（只读）
-if grep -Fq 'magpie_quota_window("autoclaw-cn", "本轮消耗")' 领积分.py && \
-   grep -Fq 'def attach_recent_models' 领积分.py && \
-   grep -Fq 'MAGPIE_AFFINITY' 领积分.py && \
+if py_hasf 'magpie_quota_window("autoclaw-cn", "本轮消耗")' && \
+   py_hasf 'def attach_recent_models' && \
+   py_hasf 'MAGPIE_AFFINITY' && \
    grep -Fq '最近模型' Sources/main.swift && \
    grep -Fq 'burning ? "模型" : "最近模型"' Sources/main.swift; then
   ok "AutoClaw 百分比按本轮峰值；行内显示最近模型（消耗中变“模型”）"
@@ -268,29 +288,29 @@ else
 fi
 
 # ㉑ WorkBuddy 周期包按本周期剩余（CycleCapacityRemain）算，不能拿整包生命周期 CapacityRemain 虚报
-if grep -Fq 'def pkg_remain(p):' 领积分.py && \
-   grep -Fq 'p.get("CycleCapacityRemain")' 领积分.py && \
-   grep -Fq 'return min(vals) if vals else 0' 领积分.py; then
+if py_hasf 'def pkg_remain(p):' && \
+   py_hasf 'p.get("CycleCapacityRemain")' && \
+   py_hasf 'return min(vals) if vals else 0'; then
   ok "WorkBuddy 周期包按本周期剩余算（与 Magpie 口径一致）"
 else
   bad "WorkBuddy 仍按整包 CapacityRemain 加总，周期包会虚报"
 fi
 
 # ㉒ 没有真实分母时不许编百分比（MiniMax 只给剩余、AutoClaw 拿不到本轮峰值都要显示绝对值）
-if grep -Fq 'total=None,' 领积分.py && \
-   grep -Fq 'base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None' 领积分.py && \
-   grep -Fq 'if new.get("remaining") is not None and new.get("total") is None:' 领积分.py; then
+if py_hasf 'total=None,' && \
+   py_hasf 'base = peak if (peak or 0) > 0 and amount is not None and amount <= peak else None' && \
+   py_hasf 'if new.get("remaining") is not None and new.get("total") is None:'; then
   ok "无分母时不编百分比（MiniMax / AutoClaw 只显示绝对值）"
 else
   bad "仍有把剩余当总量、编出假 100% 的路径"
 fi
 
 # ㉓ 腾讯 Marvis 只读接入：额度取自 Magpie「令牌用量」，没有签到通道
-if grep -Fq "def inventory_marvis" 领积分.py && \
-   grep -Fq 'magpie_quota_window("marvis", "令牌用量")' 领积分.py && \
-   grep -Fq '"marvis": inventory_marvis' 领积分.py && \
+if py_hasf "def inventory_marvis" && \
+   py_hasf 'magpie_quota_window("marvis", "令牌用量")' && \
+   py_hasf 'inventory=inventory_marvis' && \
    grep -Fq '"com.tencent.mac.marvis": ("marvis"' Sources/main.swift && \
-   ! grep -qE "def collect_marvis|marvis.*checkin" 领积分.py; then
+   ! grep -rqE "def collect_marvis|marvis.*checkin" 领积分.py xubei; then
   ok "Marvis 只读接入（额度取自 Magpie，无签到）"
 else
   bad "Marvis 接入缺失，或出现了不该有的签到代码"
@@ -306,9 +326,9 @@ else
 fi
 
 # ㉕ MiniMax 与 Magpie 同步：优先读 minimax-code 的 Credits 窗口；百分比一位小数、金额两位小数
-if grep -Fq "def magpie_minimax_inventory" 领积分.py && \
-   grep -Fq 'magpie_quota_window("minimax-code", "Credits")' 领积分.py && \
-   grep -Fq 'basis=limit' 领积分.py && \
+if py_hasf "def magpie_minimax_inventory" && \
+   py_hasf 'magpie_quota_window("minimax-code", "Credits")' && \
+   py_hasf 'basis=limit' && \
    grep -Fq 'String(format: "%.1f%%", pct)' Sources/main.swift && \
    grep -Fq 'String(format: "%.2f", n)' Sources/main.swift; then
   ok "MiniMax 与 Magpie 同步；百分比一位小数、金额两位小数"
@@ -318,11 +338,11 @@ fi
 
 # ㉖ AutoClaw 2.6 连签卡片：纯接口领取（不打开桌面端）；卡片钱按 biz_date 统一记账，
 #    活跃奖励链只认 user_active 流水，两套不重复入账（2026-12-08 实测卡片 300 也进活动流水）
-if grep -Fq "def _collect_autoclaw_checkin" 领积分.py && \
-   grep -Fq 'X-Channel": "official"' 领积分.py && \
-   grep -Fq "client_request_id" 领积分.py && \
-   grep -Fq 'f"autoclaw-card-{biz_date}"' 领积分.py && \
-   grep -Fq '"user_active" in' 领积分.py; then
+if py_hasf "def _collect_autoclaw_checkin" && \
+   py_hasf 'X-Channel": "official"' && \
+   py_hasf "client_request_id" && \
+   py_hasf 'f"autoclaw-card-{biz_date}"' && \
+   py_hasf '"user_active" in'; then
   ok "AutoClaw 连签卡片纯接口领取；卡片钱按日期记账，活跃奖励链不重复入账"
 else
   bad "AutoClaw 连签卡片缺失，或与活跃奖励链重复记账"
@@ -330,13 +350,13 @@ fi
 
 # ㉗ 商汤小浣熊：签到靠 setting_info（官方客户端打开同款调用），到没到账只认收入账单里的
 #    daily_grant/reward_grant（setting_info 返回不代表发了，插件 #1809）；额度取 Magpie 同份。
-if grep -Fq "def collect_raccoon" 领积分.py && \
-   grep -Fq "def _collect_raccoon_one" 领积分.py && \
-   grep -Fq "def _raccoon_income_bills" 领积分.py && \
-   grep -Fq '/api/web/office/v3/setting_info' 领积分.py && \
-   grep -Fq '/api/web/points/v2/bills' 领积分.py && \
-   grep -Fq 'if before > 0:' 领积分.py && \
-   grep -Fq 'items.append(collect_raccoon())' 领积分.py && \
+if py_hasf "def collect_raccoon" && \
+   py_hasf "def _collect_raccoon_one" && \
+   py_hasf "def _raccoon_income_bills" && \
+   py_hasf '/api/web/office/v3/setting_info' && \
+   py_hasf '/api/web/points/v2/bills' && \
+   py_hasf 'if before > 0:' && \
+   py_hasf 'collect=collect_raccoon' && \
    grep -Fq '"Raccoon": return "商汤小浣熊"' Sources/main.swift; then
   ok "商汤小浣熊签到（setting_info 触发 + 收入账单核对，先读后签）"
 else
@@ -346,10 +366,10 @@ fi
 # ㉘ WorkBuddy「今天已签到」（别处签过）也要补记当日台账：金额问 WorkBuddy 自己的签到状态
 #    （today_credit），读不到就只报已签不记数——不许硬编 100 冒充，也不许按「当天最大的包」猜
 #    （新账号当天还会建 15000 的赠送包，猜错会把赠送记成签到）
-if grep -Fq "def _workbuddy_today_credit" 领积分.py && \
-   grep -Fq 'checkin-activity-status' 领积分.py && \
-   grep -Fq '_workbuddy_today_credit(rec)' 领积分.py && \
-   grep -Fq '按 WorkBuddy 自己报的今日签到分补记' 领积分.py; then
+if py_hasf "def _workbuddy_today_credit" && \
+   py_hasf 'checkin-activity-status' && \
+   py_hasf '_workbuddy_today_credit(rec)' && \
+   py_hasf '按 WorkBuddy 自己报的今日签到分补记'; then
   ok "WorkBuddy 已签补记（金额问 WorkBuddy 自己的今日签到分，读不到不编数）"
 else
   bad "WorkBuddy 已签补记缺失——今日实领会一直是 0"
@@ -357,12 +377,12 @@ fi
 
 # ㉙ StepCode 活动额度：GetCreditCampaigns 说可领才调 ClaimCreditCampaign 领一次；
 #    领没领到以重读 ListMyCreditGrants 账单为准。会话只读 ~/.stepcode/step-login.json，不刷新不写回。
-if grep -Fq "def collect_stepcode" 领积分.py && \
-   grep -Fq 'GetCreditCampaigns' 领积分.py && \
-   grep -Fq 'ClaimCreditCampaign' 领积分.py && \
-   grep -Fq 'has_available_activity' 领积分.py && \
-   grep -Fq 'ListMyCreditGrants' 领积分.py && \
-   grep -Fq 'items.append(collect_stepcode())' 领积分.py && \
+if py_hasf "def collect_stepcode" && \
+   py_hasf 'GetCreditCampaigns' && \
+   py_hasf 'ClaimCreditCampaign' && \
+   py_hasf 'has_available_activity' && \
+   py_hasf 'ListMyCreditGrants' && \
+   py_hasf 'collect=collect_stepcode' && \
    grep -Fq '"com.stepfun.stepcode"' Sources/main.swift; then
   ok "StepCode 活动额度领取（先查可领、领后按账单核对）"
 else
@@ -371,10 +391,10 @@ fi
 
 # ㉚ 魔搭社区只读：魔搭没有签到 API，代签靠冒充网页登录、违反用户协议（插件 README 明写），
 #    所以续杯绝不代签——只读 Magpie 的魔粒卡片；代码里不许出现 login/info 的真实调用
-if grep -Fq "def inventory_msmoli" 领积分.py && \
-   grep -Fq 'inventory_msmoli()' 领积分.py && \
-   ! grep -Fq '"/api/v1/users/login/info"' 领积分.py && \
-   grep -Fq '"msmoli": inventory_msmoli' 领积分.py; then
+if py_hasf "def inventory_msmoli" && \
+   py_hasf 'inventory=inventory_msmoli' && \
+   ! py_hasf '"/api/v1/users/login/info"' && \
+   ! grep -rqE "def collect_msmoli|collect=collect_msmoli" 领积分.py xubei; then
   ok "魔搭社区只读（不代签），代签开关留在 Magpie"
 else
   bad "魔搭社区出现了代签调用，或只读盘查缺失——代签违反魔搭用户协议"
@@ -394,11 +414,11 @@ fi
 
 # ㉜ LobsterAI（有道龙虾）：只读 Magpie 已存凭据签到（rotating refresh token 绝不自己刷新），
 #    走 slot → context → check_in 链路，额度取 Magpie 同份，不编分母
-if grep -Fq "def collect_lobsterai" 领积分.py && \
-   grep -Fq "def inventory_lobsterai" 领积分.py && \
-   grep -Fq 'magpie_auth_all("lobsterai")' 领积分.py && \
-   grep -Fq 'items.append(collect_lobsterai())' 领积分.py && \
-   grep -Fq '"lobsterai": inventory_lobsterai' 领积分.py && \
+if py_hasf "def collect_lobsterai" && \
+   py_hasf "def inventory_lobsterai" && \
+   py_hasf 'magpie_auth_all("lobsterai")' && \
+   py_hasf 'collect=collect_lobsterai' && \
+   py_hasf 'inventory=inventory_lobsterai' && \
    grep -Fq '"LobsterAI": "lobsterai"' Sources/main.swift; then
   ok "LobsterAI 签到与额度盘查接入（只读 Magpie 凭据，不刷新令牌）"
 else
@@ -408,16 +428,16 @@ fi
 # ㉝ 多账号：LobsterAI / WorkBuddy 都按 Magpie 里的全部账号枚举（主账号键就是 provider，
 #    多出来的是 provider#<后缀>），每个账号各签一次、各出一行；台账 grant_id 必须带账号，
 #    否则两个账号同一天会互相顶掉（第二个账号的入账被去重吞掉）
-if grep -Fq "def magpie_auth_all" 领积分.py && \
-   grep -Fq "def magpie_providers" 领积分.py && \
-   grep -Fq 'f"codebuddy-{acct}"' 领积分.py && \
-   grep -Fq 'f"lobsterai-{acct}"' 领积分.py && \
-   grep -Fq 'f"raccoon-{acct}"' 领积分.py && \
-   grep -Fq 'f"trae-{acct}"' 领积分.py && \
-   grep -Fq "workbuddy-checkin-{acct + '-' if acct else ''}" 领积分.py && \
-   grep -Fq "lobsterai-{acct + '-' if acct else ''}" 领积分.py && \
-   grep -Fq "raccoon-{acct + '-' if acct else ''}" 领积分.py && \
-   grep -Fq "trae-checkin-{acct + '-' if acct else ''}" 领积分.py; then
+if py_hasf "def magpie_auth_all" && \
+   py_hasf "def magpie_providers" && \
+   py_hasf 'f"codebuddy-{acct}"' && \
+   py_hasf 'f"lobsterai-{acct}"' && \
+   py_hasf 'f"raccoon-{acct}"' && \
+   py_hasf 'f"trae-{acct}"' && \
+   py_hasf "workbuddy-checkin-{acct + '-' if acct else ''}" && \
+   py_hasf "lobsterai-{acct + '-' if acct else ''}" && \
+   py_hasf "raccoon-{acct + '-' if acct else ''}" && \
+   py_hasf "trae-checkin-{acct + '-' if acct else ''}"; then
   ok "LobsterAI / WorkBuddy / 小浣熊 / Trae 多账号各签一次各出一行（grant_id 带账号，不互相顶掉）"
 else
   bad "多账号枚举缺失，或台账 grant_id 没带账号——第二个账号的入账会被去重吞掉"
@@ -425,12 +445,12 @@ fi
 
 # ㉞ WorkBuddy 只读 Magpie 令牌：登录与续期都由 Magpie 独占，续杯不许再自己续期，
 #    桌面端那条自持链（IDE 登录库 / .codebuddy-auth.json / --seed-workbuddy）必须已经删干净
-if grep -Fq "def workbuddy_call(rec" 领积分.py && \
-   grep -Fq "def _workbuddy_accounts" 领积分.py && \
-   grep -Fq '"workbuddy-ai"' 领积分.py && \
-   ! grep -Fq '_wb_refresh' 领积分.py && \
-   ! grep -Fq 'seed-workbuddy' 领积分.py && \
-   ! grep -Fq '.codebuddy-auth.json' 领积分.py; then
+if py_hasf "def workbuddy_call(rec" && \
+   py_hasf "def _workbuddy_accounts" && \
+   py_hasf '"workbuddy-ai"' && \
+   ! py_hasf '_wb_refresh' && \
+   ! py_hasf 'seed-workbuddy' && \
+   ! py_hasf '.codebuddy-auth.json'; then
   ok "WorkBuddy 只读 Magpie 令牌（国内版 + 国际版，桌面端自持续期链已删干净）"
 else
   bad "WorkBuddy 仍在自己续期，或没走 Magpie 凭据——refresh token 一次性，会把 Magpie 踢下线"
@@ -453,12 +473,22 @@ fi
 
 # ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，
 #    加进去会让那一行虚高 15000 分；note 里要如实提一句
-if grep -Fq "def _wb_credit_packages" 领积分.py && \
-   grep -Fq 'p.get("CapacityUnit") != "point"' 领积分.py && \
-   grep -Fq '另有资源点' 领积分.py; then
+if py_hasf "def _wb_credit_packages" && \
+   py_hasf 'p.get("CapacityUnit") != "point"' && \
+   py_hasf '另有资源点'; then
   ok "WorkBuddy 资源点不算进分（note 里如实提一句）"
 else
   bad "WorkBuddy 把资源点当分加进余额了——那一行会虚高"
+fi
+
+# ㊲ 模块化插件注册架构：新增平台只需在 xubei/providers/ 加一个文件并 register_provider
+if [ -f xubei/registry.py ] && \
+   grep -Fq "def discover_providers" xubei/registry.py && \
+   grep -Fq "def register_provider" xubei/registry.py && \
+   [ "$(find xubei/providers -maxdepth 1 -name '*.py' ! -name '__init__.py' | wc -l | tr -d ' ')" -ge 16 ]; then
+  ok "模块化插件注册架构完整（xubei/registry.py + 16 个独立 provider 插件）"
+else
+  bad "模块化插件注册架构不完整"
 fi
 
 if [ "$FAIL" -eq 0 ]; then

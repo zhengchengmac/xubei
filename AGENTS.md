@@ -5,7 +5,19 @@
 ## 常用命令
 
 - **统一门禁（改完必跑）**：`/opt/homebrew/bin/just check`（跑 `shellcheck` + `ruff` 致命错检查 + `tools/冒烟检查.sh` + `gitleaks`，全程只读）
-- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库 39 项语法与回归闸门，不 build、不联网、不碰运行态）
+- **冒烟自检**：`bash tools/冒烟检查.sh`（只查本仓库语法与 37 项业务不变量闸门，不 build、不联网、不碰运行态）
+- **单元测试**：`.venv/bin/pytest -q`（含既有回归测试 `tests/test_领积分.py` 与插件注册测试 `tests/test_registry.py`）
+
+## 模块化代码结构（新增平台只需加 1 个文件）
+
+- `领积分.py`：薄 CLI 入口与向后兼容门面（转发至 `xubei/runner.py`；供 `launchd`、Swift 菜单栏、`导入桌面端Qoder账号.command` 与单测直接调用）
+- `xubei/core.py`：路径常量、运行锁、原子写、HTTP 直连、日志、台账落盘与历史归档压缩
+- `xubei/magpie.py`：Magpie 本机只读集成（`/v1/magpie/quotas` 短缓存、`plugin-auth.json` 只读多账号凭据、`affinity.json` 最近模型映射）
+- `xubei/registry.py`：`ProviderSpec` 与 `register_provider` / `discover_providers` 自动发现注册表
+- `xubei/providers/*.py`：16 个平台独立插件（每个文件负责本家的签到 + 盘查，文件末尾调用 `register_provider(ProviderSpec(...))`）
+- `xubei/campaigns.py`：活动页与免费模型活动监控
+- `xubei/runner.py`：由注册表驱动的 `main()`、`refresh_balance()`、`write_inventory()` 与 `cli()`（零硬编码平台清单）
+- **新增 AI 平台做法**：只需在 `xubei/providers/<平台名>.py` 新建一个模块实现 `inventory_<名>()`（以及可选 `collect_<名>()`）并调用 `register_provider(ProviderSpec(...))`，无需改动 `领积分.py` 或 `xubei/runner.py`。
 - **健康守卫**：`/opt/homebrew/bin/python3 tools/守卫.py`（巡检常驻进程、数据新鲜度、台账与安装版本）
 - **构建与部署**：平时跑构建目录测试版；验收通过、准备发正式版时再跑 `./build.sh`（编译 → 切 icns → 写 Info.plist → 固定证书签名 → 同步 `/Applications/续杯.app` 并清理 `build/续杯.app` → 注册定时任务 `com.eric.agent-points` → 重载菜单栏常驻 `com.eric.agent-points.menubar`）。正式版回退用 git tag / GitHub Releases / Time Machine。
 - **首次安装**：`./install.sh`（建 `.venv`、装依赖、写 LaunchAgent、打包；需 Eric 单独确认，冒烟/测试禁止执行）
