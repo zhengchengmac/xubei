@@ -459,9 +459,9 @@ fi
 # ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> / dumate-<账号> 归到各自家族，
 #    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组），
 #    父行同样展示合计今日实领，不把多账号家的今日实领藏进子菜单
-if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"]' Sources/main.swift && \
-   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae", "DuMate"]' Sources/main.swift && \
-   grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate"]' Sources/main.swift && \
+if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate", "catpaw"]' Sources/main.swift && \
+   grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae", "DuMate", "CatPaw"]' Sources/main.swift && \
+   grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon", "dumate", "catpaw"]' Sources/main.swift && \
    grep -Fq 'let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",' Sources/main.swift && \
    grep -Fq 'func familyAggregate' Sources/main.swift && \
    grep -Fq 'agg.today_claimed = sibs.reduce(0.0)' Sources/main.swift && \
@@ -488,8 +488,8 @@ fi
 if [ -f xubei/registry.py ] && \
    grep -Fq "def discover_providers" xubei/registry.py && \
    grep -Fq "def register_provider" xubei/registry.py && \
-   [ "$(find xubei/providers -maxdepth 1 -name '*.py' ! -name '__init__.py' | wc -l | tr -d ' ')" -ge 17 ]; then
-  ok "模块化插件注册架构完整（xubei/registry.py + 17 个独立 provider 插件）"
+   [ "$(find xubei/providers -maxdepth 1 -name '*.py' ! -name '__init__.py' | wc -l | tr -d ' ')" -ge 18 ]; then
+  ok "模块化插件注册架构完整（xubei/registry.py + 18 个独立 provider 插件）"
 else
   bad "模块化插件注册架构不完整"
 fi
@@ -508,6 +508,18 @@ if py_hasf "def collect_dumate" && \
   ok "百度搭子 DuMate 签到与额度盘查接入（只读 Magpie Cookie，先查后签）"
 else
   bad "百度搭子 DuMate 签到或额度盘查接入缺失"
+fi
+
+# ㊴ 妙手（CatPaw）：只读 Magpie 凭据（多账号额度盘查，无签到）
+if py_hasf "def inventory_catpaw" && \
+   py_hasf 'magpie_auth_all("catpaw")' && \
+   py_hasf 'inventory=inventory_catpaw' && \
+   ! grep -rqE "def collect_catpaw|collect=collect_catpaw" 领积分.py xubei && \
+   grep -Fq '"CatPaw": "catpaw"' Sources/main.swift && \
+   grep -Fq '"CatPaw": return "妙手"' Sources/main.swift; then
+  ok "妙手 CatPaw 只读多账号接入（额度取自 Magpie，无签到）"
+else
+  bad "妙手 CatPaw 只读多账号接入缺失，或出现了不该有的签到代码"
 fi
 
 if [ "$FAIL" -eq 0 ]; then
