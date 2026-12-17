@@ -457,18 +457,21 @@ else
 fi
 
 # ㉟ 菜单栏认多账号家族：codebuddy-<账号> / lobsterai-<账号> / raccoon-<账号> / trae-<账号> 归到各自家族，
-#    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组）
+#    今日实领与消耗行按账号分开算；两行以上的家收进一个「家 ▸」子菜单（照方案 A 折叠分组），
+#    父行同样展示合计今日实领，不把多账号家的今日实领藏进子菜单
 if grep -Fq 'for base in ["zcode", "qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
    grep -Fq 'let MULTI_ACCOUNT_SERVICES: Set<String> = ["LobsterAI", "CodeBuddy", "Raccoon", "Trae"]' Sources/main.swift && \
    grep -Fq 'let GROUPED_FAMILIES: Set<String> = ["qoder", "trae", "codebuddy", "lobsterai", "raccoon"]' Sources/main.swift && \
    grep -Fq 'let MENU_SEATS: [String] = ["qoder", "trae", "codebuddy", "raccoon", "lobsterai",' Sources/main.swift && \
    grep -Fq 'func familyAggregate' Sources/main.swift && \
+   grep -Fq 'agg.today_claimed = sibs.reduce(0.0)' Sources/main.swift && \
    grep -Fq 'final class FamilyRow' Sources/main.swift && \
+   grep -Fq 'static func subtitleText' Sources/main.swift && \
    grep -Fq 'multiAccounts[service' Sources/main.swift && \
    grep -Fq 'MULTI_ACCOUNT_SERVICES.contains(svc)' Sources/main.swift; then
-  ok "菜单栏按方案 A 座次 + 多账号家收进子菜单（今日实领与消耗各算各的）"
+  ok "菜单栏按方案 A 座次 + 多账号家收进子菜单（父行与子行均显示今日实领）"
 else
-  bad "菜单栏座次或分组没按方案 A 实现"
+  bad "菜单栏座次或分组没按方案 A 实现，或家族父行缺少今日实领"
 fi
 
 # ㊱ WorkBuddy 的资源点（point）是另一种单位，不能当「分」加进余额——新账号名下有 15000 资源点包，
