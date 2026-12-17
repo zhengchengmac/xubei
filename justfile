@@ -24,6 +24,12 @@ pytest:
 deploy:
     ./build.sh
 
+# 查看已部署菜单栏 App 的运行态与菜单树（只读）
+dump:
+    /Applications/续杯.app/Contents/MacOS/AgentPoints --dump
+    @echo "=== MENU ==="
+    /Applications/续杯.app/Contents/MacOS/AgentPoints --dump-menu
+
 # 密钥扫描（仅扫 staged，提交前防泄露）
 secrets:
     /opt/homebrew/bin/gitleaks git --staged --no-banner .
