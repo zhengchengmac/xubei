@@ -81,7 +81,7 @@ def test_dumate_inventory_multi_account_and_expiry(isolated, monkeypatch):
     monkeypatch.setattr(dumate.magpie, "magpie_providers", lambda provider, ttl=5.0: [
         {
             "provider": "dumate",
-            "user": "EricLiu2026",
+            "user": "acc1",
             "plan": "已签到 1 天",
             "balance": "5594.72 积分",
             "windows": [{
@@ -95,7 +95,7 @@ def test_dumate_inventory_multi_account_and_expiry(isolated, monkeypatch):
         },
         {
             "provider": "dumate",
-            "user": "二号搭子",
+            "user": "acc2",
             "plan": "已签到 2 天",
             "balance": "1000 积分",
             "windows": [{"name": "Points", "amount": 0, "limit": 1000, "display": "0 / 1000"}],

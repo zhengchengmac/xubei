@@ -358,8 +358,18 @@ def inventory_dumate():
             )
         return
     for i, rec in enumerate(recs):
+        acct_id = str(rec.get("accountId") or "").strip()
+        uid = str(rec.get("uid") or "").strip()
         label = _dumate_label(rec)
-        entry = next((it for it in entries if str(it.get("user") or "") == label), None)
+        candidates = {v for v in (acct_id, uid, label) if v}
+        entry = next(
+            (
+                it for it in entries
+                if str(it.get("user") or "").strip() in candidates
+                or str(it.get("accountId") or "").strip() in candidates
+            ),
+            None,
+        )
         if entry is None and len(recs) == 1 and len(entries) == 1:
             entry = entries[0]
         _inventory_dumate_one(rec, entry, primary=(i == 0))
