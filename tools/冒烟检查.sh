@@ -514,6 +514,7 @@ fi
 if py_hasf "def inventory_catpaw" && \
    py_hasf 'magpie_auth_all("catpaw")' && \
    py_hasf 'inventory=inventory_catpaw' && \
+   [ -f 图标资源/catpaw.png ] && \
    ! grep -rqE "def collect_catpaw|collect=collect_catpaw" 领积分.py xubei && \
    grep -Fq '"CatPaw": "catpaw"' Sources/main.swift && \
    grep -Fq '"CatPaw": return "妙手"' Sources/main.swift; then

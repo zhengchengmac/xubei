@@ -7,7 +7,7 @@ from .. import core, magpie
 from ..registry import ProviderSpec, register_provider
 
 
-CATPAW_APP_PATH = "/Applications/CatPaw.app"
+CATPAW_APP_PATH = "/Applications/妙手.app"
 CATPAW_ICON_PNG = core.BASE_DIR / "图标资源" / "catpaw.png"
 
 
