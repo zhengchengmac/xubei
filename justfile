@@ -12,9 +12,17 @@ lint:
     /opt/homebrew/bin/ruff check --isolated --select E9,F63,F7,F82 领积分.py xubei tools/守卫.py
     plutil -lint com.eric.agent-points.plist
 
-# 仓库冒烟与回归闸门（Python 语法 + Swift -typecheck + 33 项业务不变量）
+# 仓库冒烟与回归闸门（Python 语法 + Swift -typecheck + 业务不变量）
 test:
     bash tools/冒烟检查.sh
+
+# Python 单元测试（使用仓库 .venv）
+pytest:
+    .venv/bin/python -m pytest -q
+
+# 编译、签名并部署到 /Applications/续杯.app
+deploy:
+    ./build.sh
 
 # 密钥扫描（仅扫 staged，提交前防泄露）
 secrets:
