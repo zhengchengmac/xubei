@@ -2,6 +2,8 @@
 """百度搭子（DuMate）平台插件：只读 Magpie 凭据，loginBonusInfo → loginBonus 签到与多账号盘查。"""
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
+import plistlib
 import re
 import urllib.error
 import urllib.request
@@ -13,10 +15,31 @@ from ..registry import ProviderSpec, register_provider
 DUMATE_CONSOLE_BASE = "https://console.bce.baidu.com"
 DUMATE_CONSOLE_HOST = "console.bce.baidu.com"
 DUMATE_ICON = str(core.BASE_DIR / "图标资源" / "dumate.png")
-DUMATE_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
-)
+DUMATE_APP_PLIST = Path("/Applications/DuMate.app/Contents/Info.plist")
+DUMATE_FALLBACK_VERSION = "1.0.102"
+
+
+def _dumate_app_version():
+    """读取本机 DuMate.app 版本号（与官方客户端 bceConsoleRequest 的 dumate-version 对齐），读不到回退兜底版本。"""
+    try:
+        if DUMATE_APP_PLIST.is_file():
+            with DUMATE_APP_PLIST.open("rb") as f:
+                ver = str(plistlib.load(f).get("CFBundleShortVersionString") or "").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return DUMATE_FALLBACK_VERSION
+
+
+def _dumate_ua(version):
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) DuMate/{version} Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
+    )
+
+
+DUMATE_UA = _dumate_ua(DUMATE_FALLBACK_VERSION)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -96,6 +119,8 @@ def _extract_csrftoken(cookies, hostname=DUMATE_CONSOLE_HOST):
 
 def _dumate_console_request(cookies, path, method="GET", body=None):
     url = f"{DUMATE_CONSOLE_BASE}{path}"
+    ver = _dumate_app_version()
+    ua = _dumate_ua(ver)
     if method == "POST":
         headers = {
             "Content-Type": "application/json",
@@ -104,14 +129,18 @@ def _dumate_console_request(cookies, path, method="GET", body=None):
             "Referer": f"{DUMATE_CONSOLE_BASE}/",
             "Cookie": _build_cookie_header(cookies, DUMATE_CONSOLE_HOST),
             "csrftoken": _extract_csrftoken(cookies, DUMATE_CONSOLE_HOST),
-            "User-Agent": DUMATE_UA,
+            "User-Agent": ua,
+            "dumate-version": ver,
+            "X-Dumate-Client-Type": "desktop",
             "Accept": "application/json",
         }
         data = json.dumps(body if body is not None else {}).encode("utf-8")
     else:
         headers = {
             "Cookie": _cookie_header_raw(cookies),
-            "User-Agent": DUMATE_UA,
+            "User-Agent": ua,
+            "dumate-version": ver,
+            "X-Dumate-Client-Type": "desktop",
             "Accept": "application/json",
             "Referer": f"{DUMATE_CONSOLE_BASE}/",
         }

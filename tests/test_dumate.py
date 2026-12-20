@@ -110,3 +110,32 @@ def test_dumate_inventory_multi_account_and_expiry(isolated, monkeypatch):
     assert "已签到 1 天" in mod.INVENTORY[0]["note"]
     bal = [l for l in mod.LEDGER_LINES if l["type"] == "balance" and l["service"] == "DuMate"]
     assert [l.get("account") for l in bal] == [None, mod.magpie_account_id(rec2)]
+
+
+def test_dumate_console_request_sends_version_headers(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"code": 0, "success": true, "result": {"hasIssued": false}}'
+
+    def fake_open(req, timeout=20):
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return _Resp()
+
+    monkeypatch.setattr(dumate, "_dumate_app_version", lambda: "1.0.102")
+    monkeypatch.setattr(dumate._NO_REDIRECT_OPENER, "open", fake_open)
+    cookies = [{"name": "bce-sessionid", "value": "sid", "domain": ".baidu.com"}]
+    res = dumate._dumate_console_request(cookies, "/api/dumate/points/loginBonus", method="POST", body={})
+    assert res == {"hasIssued": False}
+    assert captured["headers"]["dumate-version"] == "1.0.102"
+    assert captured["headers"]["x-dumate-client-type"] == "desktop"
+    assert "DuMate/1.0.102" in captured["headers"]["user-agent"]

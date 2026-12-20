@@ -44,11 +44,24 @@ def autoclaw_headers(token):
     }
 
 
+class _AutoClawEndpointGone(RuntimeError):
+    """上游接口已下线（HTTP 404），不应误报为网络断开或阻断其余独立领取链。"""
+
+
 def autoclaw_api(host, path, token, method="GET", body=None):
-    code, _, data = core.http(f"{host}{path}", method=method,
-                         headers=autoclaw_headers(token), body=body, timeout=20)
+    try:
+        code, _, data = core.http(f"{host}{path}", method=method,
+                             headers=autoclaw_headers(token), body=body, timeout=20)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("Magpie 的 AutoClaw 登录已过期，等它刷新（或打开 Magpie 刷新一次额度）") from e
+        if e.code == 404:
+            raise _AutoClawEndpointGone(f"{path} 返回 HTTP 404") from e
+        raise RuntimeError(f"{path} 返回 HTTP {e.code}") from e
     if code in (401, 403):
         raise RuntimeError("Magpie 的 AutoClaw 登录已过期，等它刷新（或打开 Magpie 刷新一次额度）")
+    if code == 404:
+        raise _AutoClawEndpointGone(f"{path} 返回 HTTP 404")
     if code != 200:
         raise RuntimeError(f"{path} 返回 HTTP {code}")
     return data if isinstance(data, dict) else {}
@@ -387,6 +400,9 @@ def collect_autoclaw():
                     "unit": "分", "grant_id": f"autoclaw-{datetime.now():%Y-%m-%d}",
                     "claimed_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
                 })
+    except _AutoClawEndpointGone as e:
+        core.log(f"[AutoClaw] 旧签到列表接口已下线（{e}），跳过并继续其余领取链")
+        sign_state = None
     except RuntimeError as e:
         return {"name": "AutoClaw", "state": "error", "detail": str(e)}
     except Exception as e:
@@ -409,15 +425,25 @@ def collect_autoclaw():
     if "claimed" in (sign_state, active_state, card_state):
         magpie._magpie_cache_clear()
     inventory_autoclaw()
-    states = [sign_state, active_state] + ([card_state] if card_state else [])
-    state = "error" if "error" in states else ("claimed" if "claimed" in states else "already")
+    states = [s for s in (sign_state, active_state, card_state) if s is not None]
+    if "error" in states:
+        state = "error"
+    elif "claimed" in states:
+        state = "claimed"
+    elif "already" in states:
+        state = "already"
+    else:
+        state = "none"
     if sign_state == "claimed":
         sign_text = f"每日签到 +{sign_got}"
     elif sign_state == "error":
         sign_text = sign_detail or "每日签到失败"
+    elif sign_state is None:
+        sign_text = ""
     else:
         sign_text = "每日签到已签过"
-    return {"name": "AutoClaw", "state": state, "detail": sign_text + active_detail + card_detail}
+    combined_detail = (sign_text + active_detail + card_detail).lstrip("｜")
+    return {"name": "AutoClaw", "state": state, "detail": combined_detail or "今日无可用领取"}
 
 
 register_provider(ProviderSpec(
