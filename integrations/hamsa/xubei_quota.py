@@ -1183,7 +1183,7 @@ def handle_xubei_panel(args: list[str]) -> tuple[bool, dict[str, Any], str]:
     except ImportError:
         return False, {}, "xubei-panel 需要 hamsa.ops_runtime 运行环境"
 
-    opts: list[str] = ["--ui=xubei", "--app", "--size=448x700", "--title=续杯"]
+    opts: list[str] = ["--ui=xubei", "--app", "--size=540x640", "--title=续杯"]
     for raw in args or []:
         tok = str(raw).strip()
         if not tok:

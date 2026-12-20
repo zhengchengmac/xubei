@@ -237,6 +237,10 @@ def test_panel_html_contracts():
     assert "/api/ops" in html
     assert "type: 'drag'" in html
     assert "type: 'float'" in html
+    assert "type: 'resize'" in html
+    assert "repeat(3," in html
+    assert "var(--h-card)" in html
+    assert "var(--h-well)" in html
     assert "url-open" in html
     assert "window.open" not in html
     for token in ("买的", "送的", "已用", "详情", "操作"):
