@@ -239,6 +239,7 @@ def test_panel_html_contracts():
     assert "type: 'float'" in html
     assert "type: 'resize'" in html
     assert "repeat(3," in html
+    assert "xb-panel-card" not in html
     assert "var(--h-card)" in html
     assert "var(--h-well)" in html
     assert "url-open" in html

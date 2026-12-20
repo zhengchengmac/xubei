@@ -60,35 +60,7 @@
     word-break: break-word;
   }
 
-  /* 主面板：Midnight Obsidian 单层卡片 */
-  .xb-panel-card {
-    background: var(--h-card);
-    border: 1px solid var(--h-card-border);
-    border-radius: 18px;
-    box-shadow: var(--h-shadow-card);
-    padding: 8px 9px 9px;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  /* 小节标题行：对齐 SectionRow */
-  .xb-section {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 3px;
-    font-size: 10.5px;
-    color: var(--h-muted);
-  }
-  .xb-section-title { font-weight: 500; }
-  .xb-legend { display: inline-flex; align-items: center; gap: 10px; color: var(--h-fg-secondary); }
-  .xb-legend-item { display: inline-flex; align-items: center; gap: 4px; }
-  .xb-dot-buy { width: 6.5px; height: 6.5px; border-radius: 50%; background: linear-gradient(135deg, var(--h-accent), #22d3ee); }
-  .xb-dot-gift { width: 6.5px; height: 6.5px; border-radius: 50%; background: linear-gradient(135deg, var(--h-ok), #2dd4bf); }
-  .xb-dot-used { width: 6.5px; height: 6.5px; border-radius: 50%; background: rgba(148, 163, 184, 0.42); }
-
-  /* 3 列方块网格 */
+  /* 3 列方块网格（直接铺在暗黑曜石底上，单层无嵌套） */
   .xb-grid-stack { display: flex; flex-direction: column; gap: 6px; }
   .xb-grid-row {
     display: grid;
@@ -97,10 +69,10 @@
   }
 
   .xb-tile {
-    background: var(--h-well);
-    border: 1px solid var(--h-well-border);
+    background: var(--h-card);
+    border: 1px solid var(--h-card-border);
     border-radius: 13px;
-    box-shadow: var(--h-shadow-well);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     padding: 7px 8px 6px;
     min-height: 82px;
     display: flex;
@@ -111,8 +83,8 @@
     position: relative;
   }
   .xb-tile:hover {
-    border-color: rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.035);
+    border-color: rgba(255, 255, 255, 0.15);
+    background: rgba(45, 49, 62, 0.85);
   }
   .xb-tile.clickable { cursor: pointer; }
   .xb-tile.active-open { border-color: rgba(78, 128, 238, 0.55); }
@@ -297,12 +269,29 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
+  /* 小节标题行：对齐 SectionRow */
+  .xb-section {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 3px;
+    font-size: 10.5px;
+    color: var(--h-muted);
+  }
+  .xb-section-title { font-weight: 500; }
+  .xb-legend { display: inline-flex; align-items: center; gap: 10px; color: var(--h-fg-secondary); }
+  .xb-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+  .xb-dot-buy { width: 6.5px; height: 6.5px; border-radius: 50%; background: linear-gradient(135deg, var(--h-accent), #22d3ee); }
+  .xb-dot-gift { width: 6.5px; height: 6.5px; border-radius: 50%; background: linear-gradient(135deg, var(--h-ok), #2dd4bf); }
+  .xb-dot-used { width: 6.5px; height: 6.5px; border-radius: 50%; background: rgba(148, 163, 184, 0.42); }
+
   .xb-bar3-btn {
     height: 28px;
     padding: 0 8px;
     border-radius: 9px;
-    border: 1px solid var(--h-well-border);
-    background: var(--h-well);
+    border: 1px solid var(--h-card-border);
+    background: var(--h-card);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     color: var(--h-fg);
     font-family: inherit;
     font-size: 11.5px;
@@ -314,7 +303,7 @@
     gap: 5px;
     transition: background 0.12s, border-color 0.12s;
   }
-  .xb-bar3-btn:hover { background: rgba(255, 255, 255, 0.065); border-color: rgba(255, 255, 255, 0.14); }
+  .xb-bar3-btn:hover { background: rgba(45, 49, 62, 0.85); border-color: rgba(255, 255, 255, 0.15); }
   .xb-bar3-btn.active { border-color: rgba(78, 128, 238, 0.55); background: rgba(78, 128, 238, 0.14); color: #b7ceff; }
   .xb-bar3-left { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
   .xb-bar3-left svg { width: 12.5px; height: 12.5px; flex-shrink: 0; color: var(--h-fg-secondary); }
@@ -407,11 +396,9 @@
 
   <div class="xb-scroll" id="scroll-root">
     <div id="header-box"></div>
-    <div class="xb-panel-card" id="panel-card">
-      <div id="quota-section"></div>
-      <div id="quota-grid"></div>
-      <div id="menu-tail"></div>
-    </div>
+    <div id="quota-section"></div>
+    <div id="quota-grid"></div>
+    <div id="menu-tail"></div>
     <pre class="xb-out" id="out" style="display:none"></pre>
   </div>
 </div>
