@@ -8,9 +8,13 @@ check: lint test secrets
 
 # 静态检查：Shell 脚本（shellcheck error 级）+ Python 致命错误（ruff）+ LaunchAgent plist 校验
 lint:
-    /opt/homebrew/bin/shellcheck -S error build.sh install.sh tools/冒烟检查.sh 导入桌面端Qoder账号.command
-    /opt/homebrew/bin/ruff check --isolated --select E9,F63,F7,F82 领积分.py xubei tools/守卫.py tools/new_provider.py
+    /opt/homebrew/bin/shellcheck -S error build.sh install.sh tools/冒烟检查.sh tools/sync_hamsa.sh 导入桌面端Qoder账号.command
+    /opt/homebrew/bin/ruff check --isolated --select E9,F63,F7,F82 领积分.py xubei integrations/hamsa/xubei_quota.py tools/守卫.py tools/new_provider.py
     plutil -lint com.eric.agent-points.plist
+
+# 同步 Hamsa 热插拔插件与悬浮微面板
+sync-hamsa:
+    bash tools/sync_hamsa.sh
 
 # 仓库冒烟与回归闸门（Python 语法 + Swift -typecheck + 业务不变量）
 test:
