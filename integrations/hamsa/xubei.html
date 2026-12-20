@@ -7,181 +7,349 @@
 <title>续杯</title>
 <link rel="stylesheet" href="/ui/theme.css" />
 <style>
-  .xb-main { flex: 1; display: flex; flex-direction: column; gap: 9px; min-height: 0; overflow: hidden; }
-  .xb-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; flex-shrink: 0; }
-  .xb-tab { height: 29px; font-size: 12px; padding: 0 6px; border-radius: 9px; display: flex; align-items: center; justify-content: center; }
-  .xb-tab.active { background: rgba(78, 128, 238, 0.24); border-color: rgba(78, 128, 238, 0.52); color: #9ec0ff; }
-  .xb-pane { display: none; flex-direction: column; gap: 8px; flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
-  .xb-pane.active { display: flex; }
-
-  .xb-toolbar { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-  .xb-pills { display: flex; gap: 4px; flex-shrink: 0; }
-  .xb-pill { height: 26px; padding: 0 9px; font-size: 11px; border-radius: 999px; }
-  .xb-pill.active { background: rgba(78, 128, 238, 0.24); border-color: rgba(78, 128, 238, 0.5); color: #9ec0ff; }
-  .xb-search { height: 26px; font-size: 11.5px; padding: 0 9px; border-radius: 999px; flex: 1; min-width: 70px; }
-
-  .xb-card {
-    background: var(--h-well); border: 1px solid var(--h-well-border); border-radius: 13px;
-    padding: 9px 11px; display: flex; flex-direction: column; gap: 5px;
-    box-shadow: var(--h-shadow-well);
+  .xb-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 2px 4px 10px 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
-  .xb-card.dead { opacity: 0.66; }
-  .xb-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .xb-name-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
-  .xb-name {
-    font-size: 12.5px; font-weight: 600; color: var(--h-fg);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+
+  /* 结论头：对齐 HeaderRow */
+  .xb-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 4px 8px 8px;
   }
+  .xb-header-icon {
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .xb-header-icon.ok { color: #34d399; }
+  .xb-header-icon.error { color: #fbbf24; }
+  .xb-header-icon.pending { color: #8cb2ff; }
+  .xb-header-body { flex: 1; min-width: 0; }
+  .xb-header-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .xb-header-title { font-size: 13px; font-weight: 600; color: var(--h-fg); }
+  .xb-header-prog {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #cbd5e1;
+  }
+  .xb-header-sub {
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.38;
+    color: var(--h-fg-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .xb-sep {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 4px 8px;
+    flex-shrink: 0;
+  }
+
+  /* 小节标题行：对齐 SectionRow */
+  .xb-section {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 8px 3px 34px;
+    font-size: 10.5px;
+    color: var(--h-muted);
+  }
+  .xb-section-title { font-weight: 500; }
+  .xb-legend { display: inline-flex; align-items: center; gap: 10px; color: var(--h-fg-secondary); }
+  .xb-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+  .xb-dot-buy { width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, #3b82f6, #22d3ee); }
+  .xb-dot-gift { width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, #22c55e, #2dd4bf); }
+  .xb-dot-used { width: 7px; height: 7px; border-radius: 50%; background: rgba(148, 163, 184, 0.42); }
+
+  /* 46px 紧凑额度行：对齐 AppBarRow / FamilyRow */
+  .xb-row {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 5px 8px 6px;
+    min-height: 46px;
+    border-radius: 8px;
+    transition: background 0.12s;
+  }
+  .xb-row:hover { background: rgba(255, 255, 255, 0.055); }
+  .xb-row.clickable { cursor: pointer; }
+  .xb-row.dead { opacity: 0.56; }
+
   @keyframes xbPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-  .xb-name.burning { animation: xbPulse 1.1s ease-in-out infinite; color: #9ec0ff; }
-
-  .xb-val { font-size: 12px; font-weight: 600; color: #d7deeb; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .xb-pct { color: #8cb2ff; margin-left: 4px; font-weight: 600; }
-  .xb-mini-btn {
-    width: 22px; height: 22px; border-radius: 6px; padding: 0; border: 1px solid transparent;
-    background: transparent; color: var(--h-fg-secondary); cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  .xb-row.burning .xb-row-icon,
+  .xb-row.burning .xb-row-name,
+  .xb-row.burning .xb-row-val,
+  .xb-row.burning .xb-row-sub,
+  .xb-row.burning .xb-bar {
+    animation: xbPulse 1.2s ease-in-out infinite;
   }
-  .xb-mini-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--h-fg); }
-  .xb-mini-btn svg { width: 12px; height: 12px; }
+
+  .xb-row-icon {
+    width: 18px;
+    height: 18px;
+    margin-top: 1px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    object-fit: contain;
+  }
+  .xb-row-icon-fallback {
+    width: 18px;
+    height: 18px;
+    margin-top: 1px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    background: rgba(78, 128, 238, 0.22);
+    color: #9ec0ff;
+    font-size: 10px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .xb-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .xb-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-height: 18px; }
+  .xb-row-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--h-fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .xb-row.family .xb-row-name { font-weight: 600; }
+
+  .xb-row-right { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .xb-row-val {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--h-fg-secondary);
+  }
+  .xb-pct { font-size: 12.5px; font-weight: 600; color: var(--h-fg); }
+  .xb-pct-sym { font-size: 11px; color: var(--h-fg-secondary); }
+  .xb-num { font-size: 11px; font-weight: 500; color: var(--h-fg); }
+  .xb-val-warn .xb-pct, .xb-val-warn .xb-num { color: #fbbf24; }
+  .xb-val-crit .xb-pct, .xb-val-crit .xb-num { color: #f87171; }
+  .xb-val-orange { font-size: 11px; font-weight: 500; color: #fb923c; }
+
+  .xb-row-refresh {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--h-fg-secondary);
+    cursor: pointer;
+    padding: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  .xb-row:hover .xb-row-refresh { display: inline-flex; }
+  .xb-row-refresh:hover { background: rgba(255, 255, 255, 0.12); color: var(--h-fg); }
+  .xb-row-refresh svg { width: 11px; height: 11px; }
+
+  .xb-row-sub {
+    font-size: 10.5px;
+    line-height: 13px;
+    color: var(--h-fg-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .xb-earned-pos { color: #34d399; }
+  .xb-model-burn { color: #fb923c; font-weight: 500; }
+  .xb-exp-ok { color: #34d399; }
+  .xb-exp-warn { color: #fb923c; }
 
   .xb-bar {
-    height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.07);
-    overflow: hidden; display: flex; width: 100%;
+    height: 5px;
+    margin-top: 2px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.18);
+    overflow: hidden;
+    display: flex;
+    width: 100%;
   }
-  .xb-bar-buy { height: 100%; background: #4e80ee; }
-  .xb-bar-gift { height: 100%; background: #34d399; }
-  .xb-meta { font-size: 11px; color: var(--h-fg-secondary); line-height: 1.38; word-break: break-word; }
+  .xb-bar-buy { height: 100%; background: linear-gradient(90deg, #3b82f6, #22d3ee); }
+  .xb-bar-gift { height: 100%; background: linear-gradient(90deg, #22c55e, #2dd4bf); }
+  .xb-bar-used { height: 100%; background: rgba(148, 163, 184, 0.25); }
 
-  .xb-family-kids {
-    display: none; flex-direction: column; gap: 6px; margin-top: 4px;
-    padding-left: 9px; border-left: 2px solid rgba(78, 128, 238, 0.28);
+  .xb-kids {
+    display: none;
+    flex-direction: column;
+    gap: 1px;
+    margin: 1px 0 3px 16px;
+    padding-left: 8px;
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
   }
-  .xb-family-kids.open { display: flex; }
+  .xb-kids.open { display: flex; }
 
-  .xb-fold-btn {
-    width: 100%; text-align: left; display: flex; align-items: center; justify-content: space-between;
-    padding: 7px 10px; font-size: 11.5px; color: var(--h-fg-secondary); border-radius: 10px;
+  /* 菜单型折叠入口：对齐 详情 ▸ / 活动 [N] ▸ / 操作 ▸ */
+  .xb-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    min-height: 26px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--h-fg);
+    transition: background 0.12s;
+    border: none;
+    background: transparent;
+    width: 100%;
+    text-align: left;
+    font-family: inherit;
   }
-  .xb-dead-list { display: none; flex-direction: column; gap: 6px; }
-  .xb-dead-list.open { display: flex; }
+  .xb-menu-item:hover { background: rgba(255, 255, 255, 0.07); }
+  .xb-menu-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .xb-menu-icon {
+    width: 16px;
+    height: 16px;
+    color: var(--h-fg-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .xb-menu-icon svg { width: 14px; height: 14px; }
+  .xb-menu-right { display: inline-flex; align-items: center; gap: 6px; color: var(--h-fg-secondary); font-size: 11px; flex-shrink: 0; }
+  .xb-pill-badge {
+    min-width: 18px;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #4e80ee;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-variant-numeric: tabular-nums;
+  }
 
-  .xb-sec-title { font-size: 11px; color: var(--h-fg-secondary); margin: 2px 0 -2px 2px; font-weight: 500; }
-  .xb-row-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 7px 10px; background: var(--h-well); border: 1px solid var(--h-well-border); border-radius: 11px;
+  .xb-subpanel {
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    margin: 2px 0 4px 16px;
+    padding-left: 8px;
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
   }
-  .xb-link-btn {
-    text-align: left; width: 100%; display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; padding: 8px 10px; border-radius: 11px; font-size: 12px;
+  .xb-subpanel.open { display: flex; }
+
+  .xb-text-line {
+    padding: 3px 8px;
+    font-size: 11.5px;
+    line-height: 1.42;
+    color: var(--h-fg-secondary);
+    word-break: break-word;
+    user-select: text;
   }
-  .xb-grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
-  .xb-act-btn { height: 34px; font-size: 12px; display: flex; align-items: center; justify-content: center; gap: 5px; padding: 0 8px; }
+  .xb-text-line.strong { color: var(--h-fg); font-weight: 500; }
+
+  .xb-free-row {
+    padding: 4px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    opacity: 0.65;
+  }
+  .xb-free-top { display: flex; justify-content: space-between; font-size: 12px; color: var(--h-fg); }
+  .xb-free-sub { font-size: 10.5px; color: var(--h-fg-secondary); }
+
   .xb-out {
-    min-height: 74px; max-height: 140px; overflow: auto;
-    background: var(--h-well); border: 1px solid var(--h-well-border); border-radius: 11px;
-    padding: 8px 10px; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px;
-    line-height: 1.45; color: #c7d0e0; white-space: pre-wrap; word-break: break-word; user-select: text;
-    margin: 0;
+    margin: 4px 8px 2px;
+    padding: 7px 9px;
+    background: var(--h-well);
+    border: 1px solid var(--h-well-border);
+    border-radius: 8px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    line-height: 1.42;
+    color: #c7d0e0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 120px;
+    overflow: auto;
+    user-select: text;
   }
-  .xb-foot { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--h-muted); flex-shrink: 0; padding-top: 2px; }
-  .xb-empty { font-size: 11.5px; color: var(--h-muted); padding: 12px 6px; text-align: center; }
 </style>
 </head>
 <body>
 <div class="h-shell">
   <div class="h-titlebar" id="titlebar">
     <div class="h-title-left">
-      <span class="h-title-text">续杯 · 额度面板</span>
+      <span class="h-title-text" id="tb-title">续杯</span>
     </div>
     <div class="h-title-right">
       <button class="h-tb-btn" id="btn-pin" title="置顶窗口" onclick="togglePin()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
       </button>
-      <button class="h-tb-btn" title="全量刷新余额" onclick="triggerRefresh('all')">
+      <button class="h-tb-btn" id="btn-refresh" title="刷新全部余额" onclick="triggerRefresh('all')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
-      <button class="h-tb-btn" title="立即领分并自愈" onclick="triggerClaim(true)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-      </button>
     </div>
   </div>
 
-  <div class="h-status-pill" style="margin-bottom:8px;flex-shrink:0;">
-    <span class="h-dot" id="dot"></span>
-    <span class="h-status" id="status-txt">正在加载续杯快照...</span>
-  </div>
-
-  <div class="xb-main">
-    <div class="xb-tabs">
-      <button class="h-btn xb-tab active" data-tab="quota" onclick="switchTab('quota', this)">额度</button>
-      <button class="h-btn xb-tab" data-tab="expiry" onclick="switchTab('expiry', this)">到期与活动</button>
-      <button class="h-btn xb-tab" data-tab="ops" onclick="switchTab('ops', this)">运维与自愈</button>
-    </div>
-
-    <div class="xb-pane active" id="pane-quota">
-      <div class="xb-toolbar">
-        <div class="xb-pills">
-          <button class="h-btn xb-pill active" data-filter="active" onclick="setFilter('active', this)">可用</button>
-          <button class="h-btn xb-pill" data-filter="expiring" onclick="setFilter('expiring', this)">临期</button>
-          <button class="h-btn xb-pill" data-filter="all" onclick="setFilter('all', this)">全部</button>
-        </div>
-        <input id="q-search" class="h-input xb-search" type="text" placeholder="搜索平台..." oninput="renderQuota()" />
-      </div>
-      <div id="quota-list" style="display:flex;flex-direction:column;gap:7px;"></div>
-    </div>
-
-    <div class="xb-pane" id="pane-expiry">
-      <div class="xb-sec-title">即将到期（近 60 笔未过期入账）</div>
-      <div id="expiry-list" style="display:flex;flex-direction:column;gap:6px;"></div>
-      <div class="xb-sec-title">官方活动与免费模型</div>
-      <div id="campaign-list" style="display:flex;flex-direction:column;gap:6px;"></div>
-    </div>
-
-    <div class="xb-pane" id="pane-ops">
-      <div class="xb-sec-title">快捷运维</div>
-      <div class="xb-grid2">
-        <button class="h-btn h-btn-primary xb-act-btn" onclick="triggerClaim(true)">一键领分+自愈</button>
-        <button class="h-btn xb-act-btn" onclick="triggerClaim(false)">仅领分(不自愈)</button>
-        <button class="h-btn xb-act-btn" onclick="runOps('xubei-heal', ['--retry'])">异常自愈重试</button>
-        <button class="h-btn xb-act-btn" onclick="triggerRefresh('all')">全量刷新余额</button>
-      </div>
-
-      <div class="xb-sec-title">Qoder 桌面端账号切换</div>
-      <div id="qoder-accts" style="display:flex;flex-direction:column;gap:6px;">
-        <button class="h-btn xb-act-btn" onclick="loadQoderAccounts()">读取 Qoder 账号列表</button>
-      </div>
-
-      <div class="xb-sec-title">今日领分明细</div>
-      <div id="status-items" style="display:flex;flex-direction:column;gap:5px;"></div>
-
-      <div class="xb-sec-title">凭据健康</div>
-      <div id="cred-list" style="display:flex;flex-direction:column;gap:5px;"></div>
-
-      <div class="xb-sec-title">执行回执</div>
-      <pre class="xb-out" id="out">点击任意操作查看实时回执。</pre>
-    </div>
-  </div>
-
-  <div class="xb-foot">
-    <span id="foot-left">续杯 × Hamsa</span>
-    <span id="elapsed-txt">-</span>
+  <div class="xb-scroll" id="scroll-root">
+    <div id="header-box"></div>
+    <div class="xb-sep"></div>
+    <div id="quota-section"></div>
+    <div id="quota-rows"></div>
+    <div id="menu-tail"></div>
+    <pre class="xb-out" id="out" style="display:none"></pre>
   </div>
 </div>
 
 <script>
 const csrf = (document.querySelector('meta[name="hamsa-csrf"]')?.getAttribute('content') || '');
-const dot = document.getElementById('dot');
-const statusTxt = document.getElementById('status-txt');
 const outEl = document.getElementById('out');
-const elapsedTxt = document.getElementById('elapsed-txt');
-const footLeft = document.getElementById('foot-left');
+const tbTitle = document.getElementById('tb-title');
 
 let pinned = Boolean(window.__HAMSA_FLOATING__);
-let currentFilter = 'active';
 let snapData = null;
-const expandedFamilies = new Set();
-let deadOpen = false;
+let qoderAccounts = null;
+let showReceipt = false;
+
+const openState = {
+  families: new Set(),
+  detail: false,
+  dead: false,
+  expiry: false,
+  stats: false,
+  campaigns: false,
+  ops: false,
+  qoderSwitch: false,
+};
 
 if (pinned) document.getElementById('btn-pin').classList.add('active');
 
@@ -192,7 +360,7 @@ function esc(s) {
 function fmtNum(n) {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return '-';
   const v = Number(n);
-  if (Number.isInteger(v)) return String(v);
+  if (Math.abs(v - Math.round(v)) < 1e-6) return String(Math.round(v));
   return v.toFixed(2).replace(/\.?0+$/, '');
 }
 
@@ -211,21 +379,6 @@ function togglePin() {
   }
 }
 
-function switchTab(name, btn) {
-  document.querySelectorAll('.xb-tab').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.xb-pane').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('pane-' + name).classList.add('active');
-  if (name === 'ops') loadQoderAccounts();
-}
-
-function setFilter(mode, btn) {
-  currentFilter = mode;
-  document.querySelectorAll('.xb-pill').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-  renderQuota();
-}
-
 async function callOps(action, args) {
   const headers = { 'Content-Type': 'application/json' };
   if (csrf && !csrf.startsWith('__HAMSA_')) headers['X-Hamsa-Token'] = csrf;
@@ -238,32 +391,30 @@ async function callOps(action, args) {
 }
 
 async function runOps(action, args, { silent = false } = {}) {
-  const t0 = performance.now();
-  if (!silent) {
-    dot.className = 'h-dot busy';
-    statusTxt.textContent = '执行 ' + action + '...';
-  }
+  if (!silent) tbTitle.textContent = `续杯 · ${action}...`;
   try {
     const d = await callOps(action, args);
-    const ms = Math.round(performance.now() - t0);
-    elapsedTxt.textContent = ms + 'ms';
     if (d.data && d.data.snapshot) {
       snapData = d.data.snapshot;
       renderAll();
-    } else if (snapData) {
-      updateHeader();
     }
     if (!silent) {
-      dot.className = d.ok ? 'h-dot' : 'h-dot err';
+      tbTitle.textContent = d.ok ? '续杯' : `续杯 · 异常`;
       if (d.data && d.data.summary) outEl.textContent = d.data.summary;
       else if (d.error) outEl.textContent = d.error;
-      updateHeader();
+      if (!d.ok) {
+        showReceipt = true;
+        outEl.style.display = 'block';
+      }
     }
     return d;
   } catch (e) {
-    dot.className = 'h-dot err';
-    statusTxt.textContent = '连接失败';
-    if (!silent) outEl.textContent = String(e);
+    if (!silent) {
+      tbTitle.textContent = '续杯 · 连接失败';
+      outEl.textContent = String(e);
+      showReceipt = true;
+      outEl.style.display = 'block';
+    }
     return { ok: false, error: String(e) };
   }
 }
@@ -272,159 +423,419 @@ function triggerRefresh(key) {
   runOps('xubei-refresh', key && key !== 'all' ? [key] : ['all']);
 }
 
-function triggerClaim(withHeal) {
-  runOps('xubei-claim', withHeal ? [] : ['--no-heal']);
-}
-
-function openExternal(url) {
-  if (!url) return;
-  runOps('url-open', [url]);
-}
-
-function updateHeader() {
-  if (!snapData) return;
-  const st = snapData.status || {};
-  const stats = snapData.summary_stats || {};
-  const errN = (st.error_count || 0) + (st.none_count || 0);
-  if (errN > 0) {
-    dot.className = 'h-dot err';
-    statusTxt.textContent = `异常 ${errN} 项 · 今日 +${fmtNum(stats.today_claimed_total)} 分 · 可用 ${stats.active_count}`;
-  } else if (st.is_today) {
-    dot.className = 'h-dot';
-    statusTxt.textContent = `今日正常 · +${fmtNum(stats.today_claimed_total)} 分 · 可用 ${stats.active_count}`;
-  } else {
-    dot.className = 'h-dot busy';
-    statusTxt.textContent = `今日待跑 · 可用 ${stats.active_count} · 临期 ${stats.expiring_soon_count || 0}`;
+function renderHeader() {
+  const box = document.getElementById('header-box');
+  if (!snapData) {
+    box.innerHTML = `<div class="xb-header"><span class="xb-header-icon pending">◷</span><div class="xb-header-body"><div class="xb-header-title">正在读取续杯状态…</div></div></div>`;
+    return;
   }
-  footLeft.textContent = `盘查 ${snapData.updated_at || '-'} · 领分 ${st.date || ''} ${st.ran_at || ''}`.trim();
-}
-
-function appValHtml(a) {
-  if (a.dead && a.remaining === null) {
-    return `<span style="color:var(--h-fg-secondary)">${esc(a.state_text || '读不到')}</span>`;
-  }
-  const unit = esc(a.unit || '分');
-  const rem = fmtNum(a.remaining);
-  if (a.quota_known && a.ratio !== null && a.ratio !== undefined) {
-    const denom = a.basis || a.total;
-    const pct = a.ratio > 0 && a.ratio < 0.01 ? '<1%' : Math.round(a.ratio * 100) + '%';
-    return `${esc(rem)}/${esc(fmtNum(denom))} ${unit}<span class="xb-pct">${pct}</span>`;
-  }
-  return `${esc(rem)} ${unit}`;
-}
-
-function appBarHtml(a) {
-  if (!a.quota_known || a.ratio === null || a.ratio === undefined) return '';
-  if (a.purchased_ratio !== null && a.gifted_ratio !== null) {
-    const pw = Math.max(0, Math.min(100, a.purchased_ratio * 100));
-    const gw = Math.max(0, Math.min(100 - pw, a.gifted_ratio * 100));
-    return `<div class="xb-bar"><div class="xb-bar-buy" style="width:${pw}%"></div><div class="xb-bar-gift" style="width:${gw}%"></div></div>`;
-  }
-  const w = Math.max(0, Math.min(100, a.ratio * 100));
-  return `<div class="xb-bar"><div class="xb-bar-buy" style="width:${w}%"></div></div>`;
-}
-
-function appMetaHtml(a) {
-  const parts = [];
-  if (a.today_claimed > 0) parts.push(`今日 +${fmtNum(a.today_claimed)} ${esc(a.today_claimed_unit || '分')}`);
-  if (a.current) parts.push('当前在用');
-  if (a.model) parts.push(`模型 ${esc(a.model)}`);
-  if (a.expires) parts.push(esc(a.expires));
-  if (a.note && parts.length < 2) parts.push(esc(a.note));
-  return parts.join(' · ') || esc(a.state_text || '');
-}
-
-function renderCard(a, showRefresh = true) {
-  const fam = esc(a.family_key || a.key || '');
-  const burnCls = a.is_burning ? ' burning' : '';
-  const deadCls = a.dead ? ' dead' : '';
-  const refreshBtn = showRefresh && fam ? `<button class="xb-mini-btn" title="刷新该家" data-refresh="${fam}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>` : '';
-  return `<div class="xb-card${deadCls}">
-    <div class="xb-card-head">
-      <div class="xb-name-wrap">
-        <span class="xb-name${burnCls}" title="${esc(a.name)}">${esc(a.name || a.key)}</span>
+  const h = snapData.header || {};
+  const kind = h.kind || 'pending';
+  const iconSvg = kind === 'ok'
+    ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>'
+    : (kind === 'error'
+      ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>');
+  const subHtml = h.sub ? `<div class="xb-header-sub" title="${esc(h.sub)}">${esc(h.sub)}</div>` : '';
+  const progHtml = h.progress ? `<span class="xb-header-prog">${esc(h.progress)}</span>` : '';
+  box.innerHTML = `<div class="xb-header">
+    <span class="xb-header-icon ${esc(kind)}">${iconSvg}</span>
+    <div class="xb-header-body">
+      <div class="xb-header-top">
+        <span class="xb-header-title">${esc(h.head || '续杯')}</span>
+        ${progHtml}
       </div>
-      <div class="xb-val">${appValHtml(a)}</div>
-      ${refreshBtn}
+      ${subHtml}
     </div>
-    ${appBarHtml(a)}
-    <div class="xb-meta">${appMetaHtml(a)}</div>
   </div>`;
 }
 
-function renderQuota() {
-  const box = document.getElementById('quota-list');
-  if (!snapData) return;
-  const kw = document.getElementById('q-search').value.trim().toLowerCase();
-  const apps = (snapData.apps || []).filter(a => {
-    if (!kw) return true;
-    return `${a.name || ''} ${a.key || ''} ${a.model || ''}`.toLowerCase().includes(kw);
-  });
+function renderValueHtml(a) {
+  const days = a.expires_days;
+  if (days !== null && days !== undefined && Number(days) < 0) {
+    return `<span class="xb-row-val">已过期</span>`;
+  }
+  if (a.remaining === null || a.remaining === undefined) {
+    if (a.state_text) return `<span class="xb-val-orange">${esc(a.state_text)}</span>`;
+    return `<span class="xb-row-val">${a.quota_known === false ? '—' : '读不到'}</span>`;
+  }
+  const unit = esc(a.unit || '');
+  const rem = Number(a.remaining);
+  let cls = '';
+  if (!a.dead && a.denom && a.denom > 0) {
+    const pct = rem / Number(a.denom);
+    if (pct < 0.05) cls = ' xb-val-crit';
+    else if (pct < 0.20) cls = ' xb-val-warn';
+  }
+  if (unit === '%' && a.pct_text) {
+    if (a.pct_text === '<1%') return `<span class="xb-row-val${cls}"><span class="xb-pct">&lt;1%</span></span>`;
+    return `<span class="xb-row-val${cls}"><span class="xb-pct">${esc(a.pct_text.slice(0, -1))}</span><span class="xb-pct-sym">%</span></span>`;
+  }
+  if (a.has_denom && a.denom && a.pct_text) {
+    const pctPart = a.pct_text === '<1%'
+      ? `<span class="xb-pct">&lt;1%</span>`
+      : `<span class="xb-pct">${esc(a.pct_text.slice(0, -1))}</span><span class="xb-pct-sym">%</span>`;
+    return `<span class="xb-row-val${cls}">${pctPart} · <span class="xb-num">${esc(fmtNum(rem))} / ${esc(fmtNum(a.denom))}</span> ${unit}</span>`;
+  }
+  return `<span class="xb-row-val${cls}"><span class="xb-num">${esc(fmtNum(rem))}</span> ${unit}</span>`;
+}
 
-  const active = [];
-  const dead = [];
-  for (const a of apps) {
-    if (a.dead) {
-      dead.push(a);
-    } else if (currentFilter === 'expiring') {
-      if (a.expires_days !== null && a.expires_days !== undefined && Number(a.expires_days) <= 7) active.push(a);
+function renderBarHtml(a) {
+  if (a.dead) return '';
+  if (a.has_denom && a.denom && a.denom > 0) {
+    const p = Math.max(0, Math.min(100, (a.purchased_ratio || 0) * 100));
+    const g = Math.max(0, Math.min(100 - p, (a.gifted_ratio || 0) * 100));
+    const u = Math.max(0, Math.min(100 - p - g, (a.used_ratio || 0) * 100));
+    return `<div class="xb-bar"><div class="xb-bar-buy" style="width:${p}%"></div><div class="xb-bar-gift" style="width:${g}%"></div><div class="xb-bar-used" style="width:${u}%"></div></div>`;
+  }
+  if (a.indeterminate_gift) {
+    return `<div class="xb-bar"><div class="xb-bar-gift" style="width:100%"></div></div>`;
+  }
+  return '';
+}
+
+function renderSubHtml(a) {
+  const earned = Number(a.today_claimed || 0);
+  const unit = esc(a.today_claimed_unit || '分');
+  const earnedHtml = earned > 0
+    ? `<span class="xb-earned-pos">今日 +${esc(fmtNum(earned))} ${unit}</span>`
+    : `<span>今日 0 ${unit}</span>`;
+  const parts = [earnedHtml];
+
+  if (a.model) {
+    if (a.is_burning) parts.push(`<span class="xb-model-burn">模型 ${esc(a.model)}</span>`);
+    else parts.push(`<span>最近模型 ${esc(a.model)}</span>`);
+  }
+
+  let expText = String(a.expires || '');
+  let expCls = '';
+  if (expText) {
+    const known = a.remaining !== null && a.remaining !== undefined;
+    const usedUp = known && Number(a.remaining) <= 0;
+    const d = a.expires_days;
+    if (a.stale) {
+      if (!expText.includes('上次读数')) expText += '（上次读数）';
+    } else if (d !== null && d !== undefined && Number(d) < 0) {
+      expText += '（已过期）';
+    } else if (usedUp) {
+      expText = expText.includes('用完') ? expText : '额度已用完';
+    } else if (known && d !== null && d !== undefined) {
+      expCls = 'xb-exp-ok';
+      const dv = Number(d);
+      if (dv < 1) expText += `（还剩 ${Math.max(1, Math.ceil(dv * 24))} 小时）`;
+      else if (dv <= 7) expText += `（${Math.round(dv)} 天后）`;
+    }
+    if (known && a.state_text) {
+      expText = `${a.state_text} · ${expText}`;
+      expCls = 'xb-exp-warn';
+    }
+  }
+  if (a.current) {
+    expText = expText ? `当前在用 · ${expText}` : '当前在用';
+  }
+  if (expText) {
+    parts.push(`<span class="${expCls}">${esc(expText)}</span>`);
+  }
+  return parts.join(' · ');
+}
+
+function renderIconHtml(appPath, fallbackName) {
+  const icons = (snapData && snapData.icons) || {};
+  const uri = appPath ? icons[appPath] : '';
+  if (uri) return `<img class="xb-row-icon" src="${uri}" alt="" />`;
+  const ch = esc((fallbackName || '?').trim().slice(0, 1));
+  return `<span class="xb-row-icon-fallback">${ch}</span>`;
+}
+
+function renderAppRow(a, { allowRefresh = true } = {}) {
+  const fam = esc(a.family_key || a.key || '');
+  const burnCls = a.is_burning ? ' burning' : '';
+  const deadCls = a.dead ? ' dead' : '';
+  const tip = a.note ? ` title="${esc(a.note)}"` : '';
+  const refBtn = allowRefresh && fam
+    ? `<button class="xb-row-refresh" title="刷新该家" data-refresh="${fam}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
+    : '';
+  return `<div class="xb-row${deadCls}${burnCls}"${tip}>
+    ${renderIconHtml(a.app, a.name || a.key)}
+    <div class="xb-row-main">
+      <div class="xb-row-top">
+        <span class="xb-row-name" title="${esc(a.name)}">${esc(a.name || a.key)}</span>
+        <span class="xb-row-right">${refBtn}${renderValueHtml(a)}</span>
+      </div>
+      <div class="xb-row-sub">${renderSubHtml(a)}</div>
+      ${renderBarHtml(a)}
+    </div>
+  </div>`;
+}
+
+function familyAggregateRow(sibs) {
+  const rems = sibs.map(x => x.remaining).filter(v => v !== null && v !== undefined).map(Number);
+  const tots = sibs.map(x => (x.denom && x.denom > 0 ? Number(x.denom) : null));
+  const allHaveTot = tots.length > 0 && tots.every(v => v !== null);
+  const total = allHaveTot ? tots.reduce((acc, v) => acc + v, 0) : null;
+  const remaining = rems.length ? rems.reduce((acc, v) => acc + v, 0) : null;
+  let pr = 0, gr = 0;
+  for (const s of sibs) {
+    const r = Number(s.remaining || 0);
+    if (s.purchased_ratio !== null && s.denom) {
+      pr += Number(s.purchased_ratio) * Number(s.denom);
+      gr += Number(s.gifted_ratio || 0) * Number(s.denom);
     } else {
-      active.push(a);
+      const p = Math.min(Number(s.purchased || 0), r);
+      pr += p;
+      gr += Math.max(r - p, 0);
     }
   }
-
-  // 同族多账号折叠分组
-  const groups = new Map();
-  for (const a of (currentFilter === 'all' ? [...active, ...dead] : active)) {
-    const fam = a.family_key || a.key || 'other';
-    if (!groups.has(fam)) groups.set(fam, []);
-    groups.get(fam).push(a);
+  const agg = {
+    key: 'family',
+    name: '',
+    app: sibs[0].app,
+    unit: sibs[0].unit || '分',
+    remaining,
+    denom: total,
+    has_denom: total !== null && total > 0 && remaining !== null,
+    dead: false,
+    today_claimed: sibs.reduce((acc, x) => acc + Number(x.today_claimed || 0), 0),
+    today_claimed_unit: sibs[0].today_claimed_unit || '分',
+    is_burning: sibs.some(x => x.is_burning),
+  };
+  if (agg.has_denom && total > 0) {
+    const ratio = Math.max(0, Math.min(1, remaining / total));
+    agg.ratio = ratio;
+    const pct = ratio * 100;
+    agg.pct_text = (pct > 0 && pct < 1) ? '<1%' : (pct < 10 && Math.abs(pct - Math.round(pct)) >= 0.05 ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`);
+    agg.purchased_ratio = Math.min(1, pr / total);
+    agg.gifted_ratio = Math.min(1 - agg.purchased_ratio, gr / total);
+    agg.used_ratio = Math.max(0, 1 - agg.purchased_ratio - agg.gifted_ratio);
+  } else if (remaining !== null && remaining > 0) {
+    agg.indeterminate_gift = true;
   }
+  return agg;
+}
 
+function accountLabel(name) {
+  const m = String(name || '').match(/（([^）]+)）/);
+  return m ? m[1] : String(name || '');
+}
+
+function renderQuotaRows() {
+  const sec = document.getElementById('quota-section');
+  const box = document.getElementById('quota-rows');
+  if (!snapData) {
+    sec.innerHTML = '';
+    box.innerHTML = '';
+    return;
+  }
+  const active = snapData.active_apps || [];
+  if (!active.length) {
+    sec.innerHTML = '';
+    box.innerHTML = '<div class="xb-text-line">暂无可用额度行</div>';
+    return;
+  }
+  sec.innerHTML = `<div class="xb-section">
+    <span class="xb-section-title">额度</span>
+    <span class="xb-legend">
+      <span class="xb-legend-item"><i class="xb-dot-buy"></i>买的</span>
+      <span class="xb-legend-item"><i class="xb-dot-gift"></i>送的</span>
+      <span class="xb-legend-item"><i class="xb-dot-used"></i>已用</span>
+    </span>
+  </div>`;
+
+  const groupedSet = new Set(snapData.grouped_families || []);
+  const doneFam = new Set();
   let html = '';
-  for (const [fam, list] of groups.entries()) {
-    if (list.length === 1) {
-      html += renderCard(list[0], true);
-      continue;
-    }
-    const remSum = list.reduce((acc, x) => acc + (Number(x.remaining) > 0 ? Number(x.remaining) : 0), 0);
-    const todaySum = list.reduce((acc, x) => acc + (Number(x.today_claimed) || 0), 0);
-    const unit = list[0].unit || '分';
-    const isOpen = expandedFamilies.has(fam);
-    const burning = list.some(x => x.is_burning) ? ' burning' : '';
-    const titleBase = String(list[0].name || fam).split('（')[0].trim();
-    html += `<div class="xb-card">
-      <div class="xb-card-head" style="cursor:pointer" data-toggle-fam="${esc(fam)}">
-        <div class="xb-name-wrap">
-          <span class="xb-name${burning}">${esc(titleBase)}（${list.length} 账号 ${isOpen ? '▾' : '▸'}）</span>
+
+  for (const a of active) {
+    const fam = a.family_key || a.key;
+    if (groupedSet.has(fam)) {
+      if (doneFam.has(fam)) continue;
+      const sibs = active.filter(x => (x.family_key || x.key) === fam);
+      if (sibs.length > 1) {
+        doneFam.add(fam);
+        const agg = familyAggregateRow(sibs);
+        const fname = String(sibs[0].name || fam).split('（')[0].trim();
+        const isOpen = openState.families.has(fam);
+        const acctNames = sibs.map(x => accountLabel(x.name)).join(' · ');
+        const earned = Number(agg.today_claimed || 0);
+        const earnedHtml = earned > 0
+          ? `<span class="xb-earned-pos">今日 +${esc(fmtNum(earned))} ${esc(agg.today_claimed_unit)}</span>`
+          : `<span>今日 0 ${esc(agg.today_claimed_unit)}</span>`;
+        const burnCls = agg.is_burning ? ' burning' : '';
+        html += `<div class="xb-row family clickable${burnCls}" data-toggle-fam="${esc(fam)}">
+          ${renderIconHtml(agg.app, fname)}
+          <div class="xb-row-main">
+            <div class="xb-row-top">
+              <span class="xb-row-name">${esc(fname)}</span>
+              <span class="xb-row-right">
+                <button class="xb-row-refresh" title="刷新该族" data-refresh="${esc(fam)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+                ${renderValueHtml(agg)}
+              </span>
+            </div>
+            <div class="xb-row-sub">${earnedHtml} · ${sibs.length} 个账号 ${isOpen ? '▾' : '▸'} · ${esc(acctNames)}</div>
+            ${renderBarHtml(agg)}
+          </div>
         </div>
-        <div class="xb-val">${esc(fmtNum(remSum))} ${esc(unit)}</div>
-        <button class="xb-mini-btn" title="刷新该族" data-refresh="${esc(fam)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
-      </div>
-      <div class="xb-meta">${todaySum > 0 ? `今日共 +${fmtNum(todaySum)} 分 · ` : ''}点击展开/收起账号明细</div>
-      <div class="xb-family-kids${isOpen ? ' open' : ''}">
-        ${list.map(x => renderCard(x, false)).join('')}
-      </div>
-    </div>`;
-  }
-
-  if (!html) {
-    html = '<div class="xb-empty">当前筛选条件下暂无额度记录</div>';
-  }
-
-  if (currentFilter !== 'all' && dead.length > 0) {
-    html += `<button class="h-btn xb-fold-btn" id="btn-dead-fold">
-      <span>已失效 / 读不到（${dead.length} 项）</span>
-      <span>${deadOpen ? '收起 ▴' : '展开 ▾'}</span>
-    </button>
-    <div class="xb-dead-list${deadOpen ? ' open' : ''}">
-      ${dead.map(x => renderCard(x, true)).join('')}
-    </div>`;
+        <div class="xb-kids${isOpen ? ' open' : ''}">
+          ${sibs.map(s => renderAppRow(s, { allowRefresh: false })).join('')}
+        </div>`;
+        continue;
+      }
+    }
+    html += renderAppRow(a, { allowRefresh: true });
   }
   box.innerHTML = html;
 }
 
-document.getElementById('quota-list').addEventListener('click', (e) => {
+function renderMenuTail() {
+  const box = document.getElementById('menu-tail');
+  if (!snapData) {
+    box.innerHTML = '';
+    return;
+  }
+  const deadApps = snapData.dead_apps || [];
+  const fms = snapData.free_models || [];
+  const endedModels = fms.filter(m => m.is_ended);
+  const activeModels = fms.filter(m => !m.is_ended);
+  const deadCount = deadApps.length + endedModels.length;
+
+  const details = snapData.details || {};
+  const expGroups = details.expiry_groups || [];
+  const expiries = snapData.expiries || [];
+  const consumption = details.consumption || [];
+  const hasExpiryDetail = expGroups.length > 0 || consumption.length > 0 || activeModels.length > 0;
+
+  const campaigns = snapData.campaigns || [];
+  const creds = snapData.credentials || [];
+  const st = snapData.status || {};
+
+  const chev = (open) => open ? '▾' : '▸';
+
+  let html = '';
+
+  // 详情 ▸
+  html += `<button class="xb-menu-item" data-toggle-sec="detail">
+    <span class="xb-menu-left">
+      <span class="xb-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></span>
+      <span>详情</span>
+    </span>
+    <span class="xb-menu-right">${chev(openState.detail)}</span>
+  </button>`;
+
+  html += `<div class="xb-subpanel${openState.detail ? ' open' : ''}">`;
+
+  if (deadCount > 0) {
+    html += `<button class="xb-menu-item" data-toggle-sec="dead">
+      <span class="xb-menu-left"><span>已失效 / 读不到 ${deadCount} 项</span></span>
+      <span class="xb-menu-right">${chev(openState.dead)}</span>
+    </button>
+    <div class="xb-subpanel${openState.dead ? ' open' : ''}">
+      ${deadApps.map(a => renderAppRow(a, { allowRefresh: true })).join('')}
+      ${endedModels.map(m => `<div class="xb-free-row">
+        <div class="xb-free-top"><span>${esc(m.name)}</span><span>已结束</span></div>
+        <div class="xb-free-sub">免费期已于 ${esc(m.end_text || '')} 结束</div>
+      </div>`).join('')}
+    </div>`;
+  }
+
+  if (hasExpiryDetail) {
+    html += `<button class="xb-menu-item" data-toggle-sec="expiry">
+      <span class="xb-menu-left"><span>到期与活动</span></span>
+      <span class="xb-menu-right">${chev(openState.expiry)}</span>
+    </button>
+    <div class="xb-subpanel${openState.expiry ? ' open' : ''}">
+      ${expGroups.map((line, i) => `<div class="xb-text-line${i === 0 ? ' strong' : ''}">${i === 0 ? '到期：' : ''}${esc(line)}</div>`).join('')}
+      ${expiries.length ? `<div class="xb-text-line strong">逐笔到期（先花靠前的）：</div>` + expiries.slice(0, 8).map(e => `<div class="xb-text-line">  ${esc(e.expires_day)} ${esc(e.service)}${e.account_name ? `(${esc(e.account_name)})` : ''} ${esc(fmtNum(e.amount))} ${esc(e.unit)} · ${esc(e.when_text)}</div>`).join('') : ''}
+      ${consumption.map(line => `<div class="xb-text-line">${esc(line)}</div>`).join('')}
+      ${activeModels.map(m => `<div class="xb-text-line">免费模型：${esc(m.name)} · ${esc(m.end_text || '进行中')}</div>`).join('')}
+    </div>`;
+  }
+
+  html += `<button class="xb-menu-item" data-toggle-sec="stats">
+    <span class="xb-menu-left"><span>今日与统计</span></span>
+    <span class="xb-menu-right">${chev(openState.stats)}</span>
+  </button>
+  <div class="xb-subpanel${openState.stats ? ' open' : ''}">
+    <div class="xb-text-line">${esc(details.today_line || '')}</div>
+    ${details.total_claimed > 0 ? `<div class="xb-text-line strong">累计已领 ${esc(fmtNum(details.total_claimed))} 分${snapData.claimed_since ? `（自 ${esc(snapData.claimed_since)} 起）` : ''}</div>` : ''}
+    ${snapData.updated_at ? `<div class="xb-text-line">盘查于 ${esc(snapData.updated_at)} 更新</div>` : ''}
+    ${creds.filter(c => Number(c.days) <= 14).map(c => `<div class="xb-text-line">${esc(c.name)} 凭据还剩 ${esc(fmtNum(c.days))} 天</div>`).join('')}
+  </div>`;
+
+  html += `</div>`;
+
+  // 活动 [N] ▸
+  if (campaigns.length > 0) {
+    html += `<button class="xb-menu-item" data-toggle-sec="campaigns">
+      <span class="xb-menu-left">
+        <span class="xb-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg></span>
+        <span>活动</span>
+      </span>
+      <span class="xb-menu-right"><span class="xb-pill-badge">${campaigns.length}</span>${chev(openState.campaigns)}</span>
+    </button>
+    <div class="xb-subpanel${openState.campaigns ? ' open' : ''}">
+      ${campaigns.map(c => `<button class="xb-menu-item" data-open-url="${esc(c.url || '')}">
+        <span class="xb-menu-left"><span style="font-size:12px">${esc(c.source)}：${esc(c.text)}</span></span>
+        <span class="xb-menu-right">↗</span>
+      </button>`).join('')}
+    </div>`;
+  }
+
+  html += `<div class="xb-sep"></div>`;
+
+  // 操作 ▸
+  html += `<button class="xb-menu-item" data-toggle-sec="ops">
+    <span class="xb-menu-left">
+      <span class="xb-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>
+      <span>操作</span>
+    </span>
+    <span class="xb-menu-right">${chev(openState.ops)}</span>
+  </button>
+  <div class="xb-subpanel${openState.ops ? ' open' : ''}">
+    <button class="xb-menu-item" data-act="claim">
+      <span class="xb-menu-left"><span>立即领一次</span></span>
+      <span class="xb-menu-right">⚡</span>
+    </button>
+    <button class="xb-menu-item" data-act="heal">
+      <span class="xb-menu-left"><span>异常自愈重试</span></span>
+      <span class="xb-menu-right">🛡</span>
+    </button>
+    <button class="xb-menu-item" data-act="refresh-all">
+      <span class="xb-menu-left"><span>刷新全部余额</span></span>
+      <span class="xb-menu-right">↻</span>
+    </button>
+    <button class="xb-menu-item" data-toggle-sec="qoderSwitch">
+      <span class="xb-menu-left"><span>切换 Qoder 登录账号</span></span>
+      <span class="xb-menu-right">${chev(openState.qoderSwitch)}</span>
+    </button>
+    <div class="xb-subpanel${openState.qoderSwitch ? ' open' : ''}" id="qoder-switch-list">
+      ${renderQoderListHtml()}
+    </div>
+    <button class="xb-menu-item" data-act="toggle-receipt">
+      <span class="xb-menu-left"><span>${showReceipt ? '收起最近执行回执' : '查看最近执行回执'}</span></span>
+      <span class="xb-menu-right">›</span>
+    </button>
+  </div>`;
+
+  box.innerHTML = html;
+}
+
+function renderQoderListHtml() {
+  if (qoderAccounts === null) return '<div class="xb-text-line">正在读取账号…</div>';
+  if (!qoderAccounts.length) return '<div class="xb-text-line">暂未导入 Qoder 账号</div>';
+  return qoderAccounts.map(a => `<button class="xb-menu-item" data-switch-qoder="${esc(a.uid8)}">
+    <span class="xb-menu-left"><span>${a.current ? '✓ ' : '　'}${esc(a.name || a.uid8)}</span></span>
+    <span class="xb-menu-right">${a.current ? '当前' : '切换'}</span>
+  </button>`).join('');
+}
+
+async function loadQoderAccounts() {
+  const d = await callOps('xubei-qoder-accounts', []);
+  qoderAccounts = (d.ok && d.data && Array.isArray(d.data.accounts)) ? d.data.accounts : [];
+  const el = document.getElementById('qoder-switch-list');
+  if (el) el.innerHTML = renderQoderListHtml();
+}
+
+document.getElementById('scroll-root').addEventListener('click', (e) => {
   const refBtn = e.target.closest('[data-refresh]');
   if (refBtn) {
     e.stopPropagation();
@@ -434,134 +845,61 @@ document.getElementById('quota-list').addEventListener('click', (e) => {
   const famHead = e.target.closest('[data-toggle-fam]');
   if (famHead) {
     const fam = famHead.getAttribute('data-toggle-fam');
-    if (expandedFamilies.has(fam)) expandedFamilies.delete(fam);
-    else expandedFamilies.add(fam);
-    renderQuota();
+    if (openState.families.has(fam)) openState.families.delete(fam);
+    else openState.families.add(fam);
+    renderQuotaRows();
     return;
   }
-  if (e.target.closest('#btn-dead-fold')) {
-    deadOpen = !deadOpen;
-    renderQuota();
-  }
-});
-
-function renderExpiries() {
-  const expBox = document.getElementById('expiry-list');
-  const campBox = document.getElementById('campaign-list');
-  if (!snapData) return;
-
-  const exps = snapData.expiries || [];
-  if (!exps.length) {
-    expBox.innerHTML = '<div class="xb-empty">暂无即将到期的台账记录</div>';
-  } else {
-    expBox.innerHTML = exps.slice(0, 30).map(it => {
-      const dl = Number(it.days_left);
-      const cls = dl <= 2 ? 'err' : (dl <= 7 ? 'warn' : 'info');
-      const acct = it.account_name ? `(${it.account_name})` : '';
-      return `<div class="xb-row-item">
-        <div style="min-width:0;flex:1">
-          <div style="font-size:12px;font-weight:600">${esc(it.service)}${esc(acct)} · ${esc(fmtNum(it.amount))} ${esc(it.unit)}</div>
-          <div style="font-size:11px;color:var(--h-fg-secondary)">${esc(it.expires_at)} 到期</div>
-        </div>
-        <span class="h-badge ${cls}">剩 ${dl < 1 ? (dl * 24).toFixed(0) + 'h' : dl.toFixed(1) + '天'}</span>
-      </div>`;
-    }).join('');
-  }
-
-  const camps = snapData.campaigns || [];
-  const fms = snapData.free_models || [];
-  let cHtml = '';
-  for (const c of camps) {
-    cHtml += `<button class="h-btn xb-link-btn" data-url="${esc(c.url || '')}">
-      <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">[${esc(c.source)}] ${esc(c.text)}</span>
-      <span class="h-badge info">${esc((c.found_at || '').slice(5, 16) || '活动')}</span>
-    </button>`;
-  }
-  for (const m of fms) {
-    const cls = m.is_ended ? 'warn' : 'ok';
-    const tag = m.is_ended ? '已结束' : (m.end_text || '进行中');
-    cHtml += `<button class="h-btn xb-link-btn" data-url="${esc(m.url || '')}">
-      <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">免费模型 · ${esc(m.name)}</span>
-      <span class="h-badge ${cls}">${esc(tag)}</span>
-    </button>`;
-  }
-  campBox.innerHTML = cHtml || '<div class="xb-empty">暂无活动或免费模型记录</div>';
-}
-
-document.getElementById('campaign-list').addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-url]');
-  if (!btn) return;
-  const url = btn.getAttribute('data-url');
-  if (url) openExternal(url);
-});
-
-function renderOps() {
-  if (!snapData) return;
-  const items = (snapData.status && snapData.status.items) || [];
-  document.getElementById('status-items').innerHTML = items.length
-    ? items.map(it => {
-        const cls = (it.state === 'claimed' || it.state === 'already') ? 'ok' : (it.state === 'error' ? 'err' : 'warn');
-        return `<div class="xb-row-item">
-          <div style="min-width:0;flex:1">
-            <div style="font-size:12px;font-weight:600">${esc(it.name)}</div>
-            <div style="font-size:11px;color:var(--h-fg-secondary)">${esc(it.detail)}</div>
-          </div>
-          <span class="h-badge ${cls}">${esc(it.state)}</span>
-        </div>`;
-      }).join('')
-    : '<div class="xb-empty">暂无今日状态明细</div>';
-
-  const creds = snapData.credentials || [];
-  document.getElementById('cred-list').innerHTML = creds.length
-    ? creds.map(c => {
-        const cls = Number(c.days) < 14 ? 'warn' : 'ok';
-        return `<div class="xb-row-item">
-          <div style="min-width:0;flex:1">
-            <div style="font-size:12px;font-weight:600">${esc(c.name)}</div>
-            <div style="font-size:11px;color:var(--h-fg-secondary)">${esc(c.hint)}</div>
-          </div>
-          <span class="h-badge ${cls}">剩 ${esc(fmtNum(c.days))} 天</span>
-        </div>`;
-      }).join('')
-    : '<div class="xb-empty">暂无凭据到期记录</div>';
-}
-
-async function loadQoderAccounts() {
-  const box = document.getElementById('qoder-accts');
-  const d = await callOps('xubei-qoder-accounts', []);
-  if (!d.ok || !d.data || !Array.isArray(d.data.accounts)) {
-    box.innerHTML = `<div class="xb-empty">${esc(d.error || '读取失败')}</div>`;
+  const secBtn = e.target.closest('[data-toggle-sec]');
+  if (secBtn) {
+    const sec = secBtn.getAttribute('data-toggle-sec');
+    openState[sec] = !openState[sec];
+    renderMenuTail();
+    if (sec === 'qoderSwitch' && openState.qoderSwitch && qoderAccounts === null) {
+      loadQoderAccounts();
+    }
     return;
   }
-  const accts = d.data.accounts;
-  if (!accts.length) {
-    box.innerHTML = '<div class="xb-empty">暂未导入 Qoder 账号</div>';
+  const urlBtn = e.target.closest('[data-open-url]');
+  if (urlBtn) {
+    const url = urlBtn.getAttribute('data-open-url');
+    if (url) runOps('url-open', [url]);
     return;
   }
-  box.innerHTML = accts.map(a => {
-    const badge = a.current ? '<span class="h-badge ok">当前在用</span>' : `<button class="h-btn" style="height:26px;font-size:11px;padding:0 9px" data-switch-qoder="${esc(a.uid8)}">切换</button>`;
-    return `<div class="xb-row-item">
-      <div style="min-width:0;flex:1">
-        <div style="font-size:12px;font-weight:600">${esc(a.name || a.uid8)}</div>
-        <div style="font-size:11px;color:var(--h-fg-secondary)">uid ${esc(a.uid8)} · 到期 ${esc((a.expiresAt || '?').slice(0, 10))}</div>
-      </div>
-      ${badge}
-    </div>`;
-  }).join('');
-}
-
-document.getElementById('qoder-accts').addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-switch-qoder]');
-  if (!btn) return;
-  const uid8 = btn.getAttribute('data-switch-qoder');
-  if (uid8) runOps('xubei-qoder-switch', [uid8]).then(() => loadQoderAccounts());
+  const qBtn = e.target.closest('[data-switch-qoder]');
+  if (qBtn) {
+    const uid8 = qBtn.getAttribute('data-switch-qoder');
+    if (uid8) {
+      showReceipt = true;
+      outEl.style.display = 'block';
+      runOps('xubei-qoder-switch', [uid8]).then(() => loadQoderAccounts());
+    }
+    return;
+  }
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const act = actBtn.getAttribute('data-act');
+    if (act === 'claim') {
+      showReceipt = true; outEl.style.display = 'block';
+      runOps('xubei-claim', []);
+    } else if (act === 'heal') {
+      showReceipt = true; outEl.style.display = 'block';
+      runOps('xubei-heal', ['--retry']);
+    } else if (act === 'refresh-all') {
+      runOps('xubei-refresh', ['all']);
+    } else if (act === 'toggle-receipt') {
+      showReceipt = !showReceipt;
+      outEl.style.display = showReceipt ? 'block' : 'none';
+      if (showReceipt && !outEl.textContent.trim()) outEl.textContent = '暂无操作回执。';
+      renderMenuTail();
+    }
+  }
 });
 
 function renderAll() {
-  updateHeader();
-  renderQuota();
-  renderExpiries();
-  renderOps();
+  renderHeader();
+  renderQuotaRows();
+  renderMenuTail();
 }
 
 runOps('xubei-snapshot', [], { silent: false });

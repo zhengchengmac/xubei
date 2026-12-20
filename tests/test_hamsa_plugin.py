@@ -141,8 +141,11 @@ def test_snapshot_aggregation_burn_expiry_and_no_fake_denominator(monkeypatch, t
         # Trae 主账号 vs 副账号隔离
         {"type": "grant", "service": "Trae", "amount": 50, "unit": "分", "date": today, "grant_id": "g3"},
         {"type": "grant", "service": "Trae", "amount": 80, "unit": "分", "date": today, "account": "sub1", "grant_id": "g4"},
-        # 昨日与已过期 grant：不应进 today_claimed，也不进 expiries
+        # 昨日与已过期 grant：不应进 today_claimed，也不进 expiries，但计入 total_claimed
         {"type": "grant", "service": "MiniMax", "amount": 200, "unit": "分", "date": yesterday, "grant_id": "g_old", "expires_at": past_exp},
+        # 余额快照：用于近 7 天消耗计算
+        {"type": "balance", "service": "Trae", "date": yesterday, "credits": 600.0, "combined": True},
+        {"type": "balance", "service": "Trae", "date": today, "credits": 550.0, "combined": True},
     ]
 
     (tmp_path / "积分盘查.json").write_text(json.dumps(inv, ensure_ascii=False), encoding="utf-8")
@@ -160,6 +163,7 @@ def test_snapshot_aggregation_burn_expiry_and_no_fake_denominator(monkeypatch, t
     q = apps["qoder-01a158e5"]
     assert q["dead"] is False
     assert q["ratio"] == 0.6
+    assert q["pct_text"] == "60%"
     assert q["purchased_ratio"] == 0.4
     assert q["gifted_ratio"] == 0.2
     assert q["is_burning"] is True
@@ -174,6 +178,16 @@ def test_snapshot_aggregation_burn_expiry_and_no_fake_denominator(monkeypatch, t
     assert t_sub["today_claimed"] == 80.0
 
     assert apps["kimi"]["dead"] is True
+    assert [a["key"] for a in snap["active_apps"]] == ["qoder-01a158e5", "trae", "trae-sub1"]
+    assert [a["key"] for a in snap["dead_apps"]] == ["kimi"]
+    assert snap["header"]["kind"] == "error"
+    assert snap["header"]["head"] == "今天有异常"
+    assert snap["header"]["progress"] == "1/2"
+    assert snap["details"]["total_claimed"] == 430.0
+    assert len(snap["details"]["expiry_groups"]) == 1
+    assert any("Trae" in line and "日均" in line for line in snap["details"]["consumption"])
+    assert mod._quota_percent_text(0.004) == "<1%"
+    assert mod._quota_percent_text(0.035) == "3.5%"
     assert snap["summary_stats"]["active_count"] == 3
     assert snap["summary_stats"]["dead_count"] == 1
     assert snap["summary_stats"]["today_claimed_total"] == 230.0
@@ -216,7 +230,7 @@ def test_xubei_qoder_switch_validation(monkeypatch, tmp_path):
 
 
 def test_panel_html_contracts():
-    """验证微面板 HTML 对齐 HamsaPanel 协议、CSRF 与外链安全规范。"""
+    """验证微面板 HTML 对齐菜单栏 4 段式结构、HamsaPanel 协议、CSRF 与外链安全规范。"""
     html = PANEL_PATH.read_text(encoding="utf-8")
     assert "__HAMSA_CSRF__" in html
     assert "/ui/theme.css" in html
@@ -225,3 +239,5 @@ def test_panel_html_contracts():
     assert "type: 'float'" in html
     assert "url-open" in html
     assert "window.open" not in html
+    for token in ("买的", "送的", "已用", "详情", "操作"):
+        assert token in html
